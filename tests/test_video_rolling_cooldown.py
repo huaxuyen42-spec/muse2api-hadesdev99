@@ -68,14 +68,14 @@ with tempfile.TemporaryDirectory() as home:
     assert picked["id"] == a3["id"], f"expected lowest-24h-count account {a3['id']}, got {picked['id']}"
     print("PASS: video scheduler prefers lowest 24h completed video count")
 
-    # 3. Rolling cooldown duration calculation & escalation.
+    # 3. Exact 1h / 24h / 168h video limit cooldown calculation & idempotency.
     until1 = app.store.mark_video_cooldown(a1["id"], "滚动 24 小时视频额度已耗尽", mode="quota")
     delta1 = until1 - int(time.time())
-    assert 5400 <= delta1 <= 6000, f"expected ~1.5h+5m rolling cooldown, got {delta1}s"
+    assert 24 * 3600 - 15 <= delta1 <= 24 * 3600 + 15, f"expected 24h daily cooldown, got {delta1}s"
 
     until2 = app.store.mark_video_cooldown(a1["id"], "仍在耗尽周期内", mode="quota")
     delta2 = until2 - int(time.time())
-    assert delta2 >= 7100, f"expected >=2h escalated cooldown on streak=2, got {delta2}s"
+    assert 24 * 3600 - 15 <= delta2 <= 24 * 3600 + 15, f"expected 24h daily cooldown preserved, got {delta2}s"
 
     # Cooling account is skipped for video, yet still usable for image & chat.
     assert app.store.pick_account(kind="video", exclude_ids={a2["id"], a3["id"]}, record_use=False) is None
@@ -155,5 +155,6 @@ with tempfile.TemporaryDirectory() as home:
     assert len(a1_obj["video_timestamps"]) == 1, a1_obj["video_timestamps"]
     assert app.store.is_video_cooling(a1_obj), "restart-interrupted task must not mask prior quota failure"
     print("PASS: startup seeding ignores restart interruptions and restores rolling cooldown")
+    app.store.close()
 
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

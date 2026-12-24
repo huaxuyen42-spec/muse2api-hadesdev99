@@ -965,6 +965,7 @@ def test_e2e_python_noise_rust_worker_and_flowkit_muse_client_contract():
         uv_th.join(timeout=5.0)
         if getattr(app_mod.store, "_db", None) is None:
             app_mod.store = app_mod.Store(app_mod.CFG)
+            app_mod.ACCOUNT_POOL.store = app_mod.store
         sess.close()
         eng_mod._muse_http_request = orig_http
         nc.websocket.create_connection = orig_ws
@@ -973,3 +974,163 @@ def test_e2e_python_noise_rust_worker_and_flowkit_muse_client_contract():
             app_mod.store.delete_account(aid_cleanup)
         if "loop" in ws_stop:
             ws_stop["loop"].call_soon_threadsafe(ws_stop["fut"].set_result, True)
+
+
+def test_unpinned_auto_rotation_applies_exact_1h_24h_168h_per_account_even_when_failover_succeeds():
+    """Regression for SS làm phim bug (flowkit_compat.py:944 + store.py:859):
+    When calling POST /v1/videos WITHOUT `account_id` and WITHOUT `one_send`, if early
+    accounts hit 168h weekly / 1h hourly / 24h daily limits and the Gateway auto-rotates
+    to a healthy account that succeeds:
+    - Each limited account MUST immediately get its exact 1h / 24h / 168h cooldown
+      (NEVER capped at 1h..6h!), persisted in both `video_limit_*` and `video_cooldown_*`.
+    - Account rotation succeeds on the healthy backup account and delivers the video.
+    - All limited accounts remain usable (`ok=True`) for Image generation and Chat.
+    - When all remaining accounts are cooling after an account hits 1h HOURLY_VIDEO_LIMIT,
+      the 1h account is NOT overwritten with 24h LIMIT_REACHED.
+    """
+    from fastapi.testclient import TestClient
+
+    for old_a in list(app_mod.store.accounts):
+        if old_a.get("id"):
+            app_mod.store.delete_account(old_a["id"])
+    app_mod.store.clear_tasks(0)
+
+    a_wk = app_mod.store.add_account({"hatch_sess": "s_wk"}, label="acc-weekly")
+    a_hr = app_mod.store.add_account({"hatch_sess": "s_hr"}, label="acc-hourly")
+    a_dy = app_mod.store.add_account({"hatch_sess": "s_dy"}, label="acc-daily")
+    a_ok = app_mod.store.add_account({"hatch_sess": "s_ok"}, label="acc-winner")
+    for idx, acc in enumerate((a_wk, a_hr, a_dy, a_ok), start=1):
+        app_mod.store.mark(acc["id"], True, "OK")
+        raw_ref = app_mod.store._accounts_by_id[acc["id"]]
+        raw_ref["last_used"] = float(idx)
+        app_mod.store._index_account(raw_ref)
+
+    attempted_order: list[str] = []
+    mp4_name = "unpinned_winner_native.mp4"
+    os.makedirs(app_mod.CFG.media_dir, exist_ok=True)
+    mp4_path = os.path.join(app_mod.CFG.media_dir, mp4_name)
+    with open(mp4_path, "wb") as f:
+        f.write(_make_native_ai_mp4())
+
+    def fake_generate(cookies, prompt, **kwargs):
+        aid = kwargs.get("account_id")
+        attempted_order.append(aid)
+        assert not kwargs.get("one_send"), "unpinned request must NOT force one_send=True"
+        if callable(kwargs.get("on_send")):
+            kwargs["on_send"]()
+        if aid == a_wk["id"]:
+            # Multi-bubble Vietnamese 7-day limit reply (exact Production pattern)
+            raise app_mod.MuseQuotaExhaustedError(
+                "账号视频/媒体额度已耗尽: Đang tạo video 16:9, 8 giây từ 3 ảnh tham chiếu theo đúng brief của bạn. "
+                "Video chưa tạo được vì hệ thống báo đã đạt giới hạn tạo video trong 7 ngày gần nhất."
+            )
+        if aid == a_hr["id"]:
+            raise app_mod.MuseQuotaExhaustedError(
+                "账号视频/媒体额度已耗尽: Lượt tạo video đã chạm giới hạn trong giờ qua, vui lòng thử lại sau."
+            )
+        if aid == a_dy["id"]:
+            raise app_mod.MuseQuotaExhaustedError("账号视频/媒体额度已耗尽: 滚动 24 小时视频额度已用完")
+        return {"filename": mp4_name, "path": mp4_path, "size": 4180, "kind": "video"}
+
+    client = TestClient(app_mod.app)
+    hdr = {"Authorization": f"Bearer {app_mod.CFG.api_key}"}
+
+    try:
+        with patch.object(app_mod, "_renew_and_persist", side_effect=lambda ident, **_: app_mod.store.get_account(ident)), \
+             patch.object(app_mod.engine, "start"), \
+             patch.object(app_mod.engine, "reset_thread"), \
+             patch.object(app_mod.engine, "close_current_page"), \
+             patch.object(app_mod.engine, "generate", side_effect=fake_generate):
+
+            t_before = int(time.time())
+            resp = client.post(
+                "/v1/videos",
+                headers=hdr,
+                json={"prompt": "Unpinned rotation test 16:9", "images": [_make_png_9x16()], "duration": 8, "size": "16:9"},
+            )
+            assert resp.status_code == 200, resp.text
+            tid = resp.json()["id"]
+
+            detail = None
+            for _ in range(80):
+                detail = client.get(f"/v1/videos/{tid}", headers=hdr).json()
+                if detail["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+
+            assert detail is not None and detail["status"] == "completed", detail
+            assert detail["account"] == a_ok["id"]
+            assert attempted_order == [a_wk["id"], a_hr["id"], a_dy["id"], a_ok["id"]], attempted_order
+
+            pool = {a["id"]: a for a in client.get("/admin/accounts", headers=hdr).json()["accounts"]}
+
+            # 1) Account 1 (Weekly): full 168h on BOTH video_limit_until and video_cooldown_until
+            wk_pub = pool[a_wk["id"]]
+            assert wk_pub["video_limit_kind"] == "WEEKLY_VIDEO_LIMIT"
+            assert (7 * 24 * 3600 - 15) <= (wk_pub["video_limit_until"] - t_before) <= (7 * 24 * 3600 + 30)
+            assert wk_pub["video_cooldown_until"] == wk_pub["video_limit_until"]
+            assert wk_pub["ok"] is True
+
+            # 2) Account 2 (Hourly): exact 1h (3600s)
+            hr_pub = pool[a_hr["id"]]
+            assert hr_pub["video_limit_kind"] == "HOURLY_VIDEO_LIMIT"
+            assert (3600 - 15) <= (hr_pub["video_limit_until"] - t_before) <= (3600 + 30)
+            assert hr_pub["video_cooldown_until"] == hr_pub["video_limit_until"]
+            assert hr_pub["ok"] is True
+
+            # 3) Account 3 (Daily): exact 24h (86400s)
+            dy_pub = pool[a_dy["id"]]
+            assert dy_pub["video_limit_kind"] == "LIMIT_REACHED"
+            assert (24 * 3600 - 15) <= (dy_pub["video_limit_until"] - t_before) <= (24 * 3600 + 30)
+            assert dy_pub["video_cooldown_until"] == dy_pub["video_limit_until"]
+            assert dy_pub["ok"] is True
+
+            # 4) Account 4 (Winner): 0 cooldown, 1 completed video in 24h
+            ok_pub = pool[a_ok["id"]]
+            assert ok_pub["video_limit_kind"] is None and ok_pub["video_cooldown_until"] is None
+            assert ok_pub["video_24h_count"] == 1
+
+            # 5) Video scheduler skips all 3 limited accounts, while Image & Chat still use them freely!
+            vid_pick = app_mod.store.pick_account(kind="video", record_use=False)
+            assert vid_pick and vid_pick["id"] == a_ok["id"]
+            assert app_mod.store.pick_account(kind="video", exclude_ids={a_ok["id"]}, record_use=False) is None
+            for non_vid_kind in ("image", "chat", None):
+                picked_non_vid = app_mod.store.pick_account(
+                    kind=non_vid_kind, exclude_ids={a_hr["id"], a_dy["id"], a_ok["id"]}, record_use=False
+                )
+                assert picked_non_vid and picked_non_vid["id"] == a_wk["id"], (non_vid_kind, picked_non_vid)
+
+            # 6) Edge case: last remaining video-ready account (a_ok) hits 1h HOURLY_VIDEO_LIMIT with 0 backup left ->
+            # must preserve 1h HOURLY_VIDEO_LIMIT on a_ok (must NOT clobber with 24h pool-cooling error!)
+            def last_acc_hourly(cookies, prompt, **kwargs):
+                if callable(kwargs.get("on_send")):
+                    kwargs["on_send"]()
+                raise app_mod.MuseQuotaExhaustedError("账号视频/媒体额度已耗尽: 过去 1 小时的视频生成次数已达上限")
+
+            app_mod.engine.generate.side_effect = last_acc_hourly
+            t2 = int(time.time())
+            r2 = client.post(
+                "/v1/videos",
+                headers=hdr,
+                json={"prompt": "Last account hourly limit", "images": [_make_png_9x16()], "duration": 8, "size": "16:9"},
+            )
+            tid2 = r2.json()["id"]
+            d2 = None
+            for _ in range(60):
+                d2 = client.get(f"/v1/videos/{tid2}", headers=hdr).json()
+                if d2["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            assert d2 is not None and d2["status"] == "failed"
+            assert d2["error_code"] == "HOURLY_VIDEO_LIMIT", d2
+            pool2 = {a["id"]: a for a in client.get("/admin/accounts", headers=hdr).json()["accounts"]}
+            assert pool2[a_ok["id"]]["video_limit_kind"] == "HOURLY_VIDEO_LIMIT"
+            assert (3600 - 15) <= (pool2[a_ok["id"]]["video_limit_until"] - t2) <= (3600 + 30)
+    finally:
+        for acc in (a_wk, a_hr, a_dy, a_ok):
+            app_mod.store.delete_account(acc["id"])
+        try:
+            os.remove(mp4_path)
+        except OSError:
+            pass
+

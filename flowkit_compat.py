@@ -532,9 +532,12 @@ def install(app_mod) -> None:
                     detected_ts = v_until - 6 * 3600
                     a["video_limit_until"] = detected_ts + WEEKLY_VIDEO_COOLDOWN_SEC
                     a["video_limit_window_sec"] = WEEKLY_VIDEO_COOLDOWN_SEC
+                    a["video_cooldown_until"] = max(int(a.get("video_cooldown_until") or 0), a["video_limit_until"])
+                    a["video_cooldown_reason"] = "WEEKLY_VIDEO_LIMIT"
                     changed_ids.add(a["id"])
             if changed_ids:
                 st._ensure_index()
+                st._rebuild_account_index()
                 st._db_upsert_accounts_batch(changed_ids)
                 st._write_accounts_backup()
 
@@ -682,8 +685,20 @@ def install(app_mod) -> None:
             a["video_limit_reset_known"] = bool(reset_known)
             a["video_scheduled_task"] = bool(scheduled_task or a.get("video_scheduled_task"))
             # Sync upstream heap cooldown to the full 1h/24h/168h target so unpinned calls also respect it
-            a["video_cooldown_until"] = max(int(a.get("video_cooldown_until") or 0), target_until)
+            a["video_cooldown_until"] = (
+                target_until if reset_known else max(int(a.get("video_cooldown_until") or 0), target_until)
+            )
             a["video_cooldown_reason"] = kind
+            a["ok"] = True
+            a["checked_at"] = now_ts
+            wake_fmt = "%m-%d %H:%M" if (target_until - now_ts) > 86400 else "%H:%M"
+            wake_str = time.strftime(wake_fmt, time.localtime(target_until))
+            vts_cnt = len(self._prune_video_ts(a, now_ts))
+            short_tag = (
+                "近7天视频额度已达上限" if kind == "WEEKLY_VIDEO_LIMIT"
+                else ("1h视频额度已达上限" if kind == "HOURLY_VIDEO_LIMIT" else "24h视频额度已达上限")
+            )
+            a["note"] = f"视频额度冷却至 {wake_str}（24h已出 {vts_cnt} 条）: {short_tag}"
             self._index_account(a, now=now_ts)
             self._db_upsert_account(a)
             self._write_accounts_backup()
@@ -773,6 +788,71 @@ def install(app_mod) -> None:
 
     _ensure_video_key_index(store)
     _upgrade_legacy_weekly_limits_on_store(store)
+
+    _POOL_COOLING_ERR_RE = re.compile(r"视频额度均在冷却中|暂无未冷却的可用视频账号")
+    _CREDIT_EXHAUSTED_RE = re.compile(r"账号额度不足|\bout\s+of\s+credits\b|积分不足|\btoken\s+limit\b", re.I)
+
+    def _record_account_video_limit_if_any(
+        aid: str | None, exc: BaseException
+    ) -> tuple[str | None, str | None, bool]:
+        """Classify and immediately persist exact 1h / 24h / 168h video limit on `aid` for ANY request mode."""
+        if not aid:
+            return None, None, False
+        err_text = unicodedata.normalize("NFC", str(exc or ""))
+        if _POOL_COOLING_ERR_RE.search(err_text) or _CREDIT_EXHAUSTED_RE.search(err_text):
+            return None, None, False
+
+        code: str | None = None
+        if isinstance(exc, MuseVideoLimitError) and exc.limit_kind in VIDEO_LIMIT_CODES:
+            code = exc.limit_kind
+        else:
+            lk, _ = detect_video_limit_text(err_text)
+            if lk in VIDEO_LIMIT_CODES:
+                code = lk
+            elif isinstance(exc, app_mod.MuseQuotaExhaustedError):
+                code = "LIMIT_REACHED"
+        if code not in VIDEO_LIMIT_CODES:
+            return None, None, False
+
+        reset_at = app_mod.video_limit_reset_at(err_text)
+        until_ts = None
+        if reset_at:
+            try:
+                until_ts = int(datetime.fromisoformat(reset_at.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                until_ts = None
+        now_ts = int(time.time())
+        if code == "WEEKLY_VIDEO_LIMIT":
+            min_weekly = now_ts + WEEKLY_VIDEO_COOLDOWN_SEC
+            target_ts = max(until_ts, min_weekly) if until_ts else min_weekly
+        elif code == "HOURLY_VIDEO_LIMIT":
+            target_ts = until_ts if (until_ts and until_ts > now_ts) else (now_ts + HOURLY_VIDEO_COOLDOWN_SEC)
+        else:
+            target_ts = until_ts if (until_ts and until_ts > now_ts) else (now_ts + DAILY_VIDEO_COOLDOWN_SEC)
+        sched = bool(getattr(exc, "scheduled_task", False)) or scheduled_task_detected(err_text)
+        app_mod.store.record_video_limit(
+            aid,
+            code,
+            target_ts,
+            reset_known=bool(until_ts),
+            scheduled_task=sched,
+        )
+        return code, reset_at, sched
+
+    orig_record_generation_failure = app_mod._record_generation_failure
+
+    def _compat_record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:
+        if kind == "video" and isinstance(cur_acc, dict) and cur_acc.get("id"):
+            applied_code, _, _ = _record_account_video_limit_if_any(cur_acc["id"], exc)
+            if applied_code:
+                try:
+                    app_mod.engine.reset_thread()
+                except Exception:
+                    pass
+                return exc
+        return orig_record_generation_failure(cur_acc, exc, kind=kind)
+
+    app_mod._record_generation_failure = _compat_record_generation_failure
 
     # --- 3B. Strict single-attempt generation wrapper (pinned account_id / one_send) ---
     def _compat_run_generation_locked(
@@ -870,7 +950,11 @@ def install(app_mod) -> None:
                             extra_exclude=None if busy else tried_ids,
                         )
                     except (app_mod.MuseAuthError, app_mod.MuseGenerationError) as lease_err:
-                        raise (lease_err if isinstance(lease_err, app_mod.MuseQuotaExhaustedError) else last_exc)
+                        raise (
+                            last_exc
+                            if isinstance(last_exc, (app_mod.MuseQuotaExhaustedError, MuseVideoLimitError))
+                            else (lease_err if isinstance(lease_err, app_mod.MuseQuotaExhaustedError) else last_exc)
+                        )
                     cur_acc = alt
                     if not alt or (old_id and alt["id"] == old_id and not busy):
                         break
@@ -927,11 +1011,21 @@ def install(app_mod) -> None:
                         raise app_mod.MuseCancelledError("另一路并行生成已先出片，本路已取消") from exc
                     if isinstance(exc, app_mod.MuseServiceBusyError):
                         app_mod._note_overload()
-                    if strict_account and isinstance(
+                    applied_limit = None
+                    if kind == "video" and cur_acc and cur_acc.get("id"):
+                        applied_limit, _, _ = _record_account_video_limit_if_any(cur_acc["id"], exc)
+                    if applied_limit:
+                        # Exact 1h / 24h / 168h video limit persisted immediately on cur_acc
+                        # for both pinned (strict_account) and unpinned/auto-rotated requests.
+                        if not strict_account:
+                            try:
+                                app_mod.engine.reset_thread()
+                            except Exception:
+                                pass
+                        last_exc = exc
+                    elif strict_account and isinstance(
                         exc, (app_mod.MuseQuotaExhaustedError, MuseVideoLimitError, MuseLocalSubstituteVideoError)
                     ):
-                        # Under strict_account, create_video records exact 1h/24h/168h video_limit_*
-                        # instead of upstream's legacy 30m..6h probe cooldown.
                         last_exc = exc
                     elif strict_account and isinstance(exc, app_mod.MuseGenerationError) and not isinstance(
                         exc, (app_mod.MuseProxyError, app_mod.MuseAuthError)
@@ -1182,28 +1276,8 @@ def install(app_mod) -> None:
                     bool(getattr(exc, "scheduled_task", False))
                     or scheduled_task_detected(err_text)
                 ) if sent[0] else False
-                if code in VIDEO_LIMIT_CODES and used_acc[0]:
-                    until_ts = None
-                    if reset_at:
-                        try:
-                            until_ts = int(datetime.fromisoformat(reset_at.replace("Z", "+00:00")).timestamp())
-                        except ValueError:
-                            until_ts = None
-                    now_ts = int(time.time())
-                    if code == "WEEKLY_VIDEO_LIMIT":
-                        min_weekly = now_ts + WEEKLY_VIDEO_COOLDOWN_SEC
-                        target_ts = max(until_ts, min_weekly) if until_ts else min_weekly
-                    elif code == "HOURLY_VIDEO_LIMIT":
-                        target_ts = until_ts if (until_ts and until_ts > now_ts) else (now_ts + HOURLY_VIDEO_COOLDOWN_SEC)
-                    else:
-                        target_ts = until_ts if (until_ts and until_ts > now_ts) else (now_ts + DAILY_VIDEO_COOLDOWN_SEC)
-                    app_mod.store.record_video_limit(
-                        used_acc[0],
-                        code,
-                        target_ts,
-                        reset_known=bool(until_ts),
-                        scheduled_task=sched,
-                    )
+                if code in VIDEO_LIMIT_CODES and used_acc[0] and sent[0]:
+                    _record_account_video_limit_if_any(used_acc[0], exc)
                 app_mod.store.update_task(
                     tid,
                     status="failed",
