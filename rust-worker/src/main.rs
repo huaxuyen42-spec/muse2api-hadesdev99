@@ -30,8 +30,9 @@ use tokio_util_stream::ReceiverStream;
 use uuid::Uuid;
 
 use crate::media::{
-    builtin_prompt_re, clean_text, extract_candidates, extract_done_text, is_media_status_pending,
-    is_quota_exhausted, is_service_busy, media_refusal_text, pick_ext, Candidate, VIDEO_EXTS,
+    builtin_prompt_re, clean_text, detect_local_video_tool_event, extract_candidates,
+    extract_done_text, is_media_status_pending, is_quota_exhausted, is_service_busy,
+    media_refusal_text, pick_ext, Candidate, VIDEO_EXTS,
 };
 use crate::noise::{NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
 use crate::proto::ServiceEventKind;
@@ -92,6 +93,8 @@ struct GenerateReq {
     media_dir: String,
     #[serde(default)]
     refs: Vec<RefInput>,
+    #[serde(default)]
+    one_send: bool,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +119,7 @@ struct ErrorResp {
     ok: bool,
     error_kind: String,
     message: String,
+    sent: bool,
 }
 
 fn default_expect() -> String {
@@ -362,18 +366,66 @@ async fn post_chat_stream(
     proxy: Option<&ProxyConfig>,
     items: &[Value],
     session_id: &str,
-) -> Result<String, (&'static str, String)> {
+    one_send: bool,
+) -> Result<(String, bool), (&'static str, String, bool)> {
     let payload = json!({ "items": items, "session_id": session_id }).to_string();
-    for attempt in 0..2 {
-        match conn
-            .request("POST", "/chat/stream", payload.as_bytes(), Duration::from_secs(30))
-            .await
-        {
+    if one_send && conn.reused {
+        // Liveness check before writing any prompt bytes so one_send never writes into a dead socket.
+        if conn.probe_alive(Duration::from_secs(4)).await.is_err() {
+            let fresh = state
+                .pool
+                .checkout(account_id, proxy, creds, false)
+                .await
+                .map_err(|ce| {
+                    let (k, m) = classify_conn_err(&ce, proxy.is_some());
+                    (k, m, false)
+                })?;
+            let old = std::mem::replace(conn, fresh);
+            old.close().await;
+        }
+    }
+    let max_attempts = if one_send { 1 } else { 2 };
+    for attempt in 0..max_attempts {
+        let sid = match conn.send_req("POST", "/chat/stream", payload.as_bytes()).await {
+            Ok(s) => s,
+            Err(e) => {
+                // If send_req timed out, frames may already have hit the wire -> uncertain when one_send.
+                let may_have_transmitted = e.contains("timed out");
+                if !one_send && !may_have_transmitted && attempt == 0 && conn.reused {
+                    match state.pool.checkout(account_id, proxy, creds, false).await {
+                        Ok(fresh) => {
+                            let old = std::mem::replace(conn, fresh);
+                            old.close().await;
+                            continue;
+                        }
+                        Err(ce) => {
+                            let (k, m) = classify_conn_err(&ce, proxy.is_some());
+                            return Err((k, m, false));
+                        }
+                    }
+                }
+                if one_send && may_have_transmitted {
+                    return Err(("generation", format!("Noise /chat/stream send uncertain: {e}"), true));
+                }
+                let (k, m) = classify_conn_err(&e, proxy.is_some());
+                return Err((k, m, may_have_transmitted));
+            }
+        };
+        // Frames were written to the encrypted WebSocket -> prompt is now sent (or in-flight).
+        match conn.await_response(sid, "POST", "/chat/stream", Duration::from_secs(30)).await {
             Ok((code, _, body)) => {
                 if !matches!(code, 200 | 201 | 202) {
+                    let kind = if code == 401 {
+                        "auth"
+                    } else if one_send {
+                        "generation"
+                    } else {
+                        "fallback"
+                    };
                     return Err((
-                        "fallback",
+                        kind,
                         format!("Noise /chat/stream HTTP {code}: {}", String::from_utf8_lossy(&body)),
+                        false,
                     ));
                 }
                 let first_line = String::from_utf8_lossy(&body)
@@ -382,28 +434,35 @@ async fn post_chat_stream(
                     .unwrap_or("{}")
                     .to_string();
                 if let Ok(v) = serde_json::from_str::<Value>(&first_line) {
-                    if let Some(sid) = v.get("session_id").and_then(|s| s.as_str()) {
-                        return Ok(sid.to_string());
+                    if let Some(s) = v.get("session_id").and_then(|s| s.as_str()) {
+                        return Ok((s.to_string(), true));
                     }
                 }
-                return Ok(session_id.to_string());
+                return Ok((session_id.to_string(), true));
             }
             Err(e) => {
-                if attempt == 0 && conn.reused {
+                if !one_send && attempt == 0 && conn.reused {
                     match state.pool.checkout(account_id, proxy, creds, false).await {
                         Ok(fresh) => {
                             let old = std::mem::replace(conn, fresh);
                             old.close().await;
                             continue;
                         }
-                        Err(ce) => return Err(classify_conn_err(&ce, proxy.is_some())),
+                        Err(ce) => {
+                            let (k, m) = classify_conn_err(&ce, proxy.is_some());
+                            return Err((k, m, true));
+                        }
                     }
                 }
-                return Err(classify_conn_err(&e, proxy.is_some()));
+                if one_send {
+                    return Err(("generation", format!("Noise /chat/stream ACK lost after send: {e}"), true));
+                }
+                let (k, m) = classify_conn_err(&e, proxy.is_some());
+                return Err((k, m, true));
             }
         }
     }
-    Err(("fallback", "chat/stream retries exhausted".into()))
+    Err(("fallback", "chat/stream retries exhausted".into(), false))
 }
 
 async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -424,13 +483,14 @@ async fn handle_generate(State(st): State<Arc<AppState>>, Json(req): Json<Genera
     st.active_tasks.fetch_add(1, Ordering::Relaxed);
     let _guard = ActiveGuard(st.clone());
     match run_generate(st.clone(), req).await {
-        Ok(val) => (StatusCode::OK, Json(json!({"ok": true, "result": val}))).into_response(),
-        Err((kind, msg)) => (
+        Ok(val) => (StatusCode::OK, Json(json!({"ok": true, "sent": true, "result": val}))).into_response(),
+        Err((kind, msg, sent)) => (
             StatusCode::OK,
             Json(ErrorResp {
                 ok: false,
                 error_kind: kind.to_string(),
                 message: msg,
+                sent,
             }),
         )
             .into_response(),
@@ -444,29 +504,32 @@ impl Drop for ActiveGuard {
     }
 }
 
-async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'static str, String)> {
+async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'static str, String, bool)> {
     let deadline = Instant::now() + Duration::from_secs_f64(req.timeout.max(5.0));
     let media_dir = PathBuf::from(&req.media_dir);
     tokio::fs::create_dir_all(&media_dir)
         .await
-        .map_err(|e| ("generation", format!("mkdir media_dir failed: {e}")))?;
+        .map_err(|e| ("generation", format!("mkdir media_dir failed: {e}"), false))?;
 
     let mut conn = st
         .pool
         .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
         .await
-        .map_err(|e| classify_conn_err(&e, req.proxy.is_some()))?;
+        .map_err(|e| {
+            let (k, m) = classify_conn_err(&e, req.proxy.is_some());
+            (k, m, false)
+        })?;
 
     let (items, upload_hashes, uploaded_paths) = match prepare_items(&mut conn, &req.prompt, &req.refs).await {
         Ok(v) => v,
         Err(e) => {
             conn.close().await;
-            return Err(("generation", e));
+            return Err(("generation", e, false));
         }
     };
 
     let init_sid = Uuid::new_v4().to_string();
-    let session_id = match post_chat_stream(
+    let (session_id, _sent_ok) = match post_chat_stream(
         &st,
         &mut conn,
         &req.account_id,
@@ -474,10 +537,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
         req.proxy.as_ref(),
         &items,
         &init_sid,
+        req.one_send,
     )
     .await
     {
-        Ok(sid) => sid,
+        Ok(v) => v,
         Err(e) => {
             cleanup_uploads(&mut conn, &uploaded_paths).await;
             conn.close().await;
@@ -491,6 +555,8 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
     let mut sub_sid: Option<u64> = None;
     let mut result: Option<Result<Value, (&'static str, String)>> = None;
     let mut can_reuse = false;
+    let mut turn_texts_collected: Vec<String> = Vec::new();
+    let mut turn_tool_evs: Vec<String> = Vec::new();
 
     // 1. Push-first NDJSON subscription (/chat/subscribe)
     let sub_wait = deadline
@@ -499,9 +565,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
     if let Ok(Some((sid, mut nd_buf))) = conn.open_subscribe(&session_id, sub_wait).await {
         sub_sid = Some(sid);
         let mut last_asst_txt = String::new();
+        let mut turn_texts: Vec<String> = Vec::new();
         let mut msg_texts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut task_done_at: Option<Instant> = None;
         let mut pending_media_seen = false;
+        let mut sub_ended = false;
         let mut last_event_at = Instant::now();
         let mut last_probe_at = Instant::now();
 
@@ -580,7 +648,10 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         }
                     }
                     if !full_txt.is_empty() {
-                        last_asst_txt = full_txt.clone();
+                        if turn_texts.last().map(|s| s.as_str()) != Some(full_txt.as_str()) {
+                            turn_texts.push(full_txt.clone());
+                        }
+                        last_asst_txt = turn_texts.join(" ");
                         if is_media_status_pending(&full_txt) {
                             pending_media_seen = true;
                         }
@@ -629,21 +700,21 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         if sub_sid.is_none() {
                             break 'push;
                         }
-                        if is_quota_exhausted(&full_txt) {
+                        if is_quota_exhausted(&last_asst_txt) {
                             result = Some(Err((
                                 "quota",
-                                format!("账号视频/媒体额度已耗尽: {}", clean_text(&full_txt, 240)),
+                                format!("账号视频/媒体额度已耗尽: {}", clean_text(&last_asst_txt, 600)),
                             )));
                             break 'push;
                         }
-                        if let Some(refusal) = media_refusal_text(&full_txt, &req.expect) {
+                        if let Some(refusal) = media_refusal_text(&last_asst_txt, &req.expect) {
                             result = Some(Err(("refusal", format!("模型未生成媒体，仅返回文本: {refusal}"))));
                             break 'push;
                         }
                         if req.expect == "video"
                             && builtin_sent < 2
                             && builtin_prompt_re().is_match(&full_txt)
-                            && !is_quota_exhausted(&full_txt)
+                            && !is_quota_exhausted(&last_asst_txt)
                         {
                             builtin_sent += 1;
                             let reply = json!({
@@ -653,6 +724,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             .to_string();
                             let _ = conn.send_req("POST", "/chat/stream", reply.as_bytes()).await;
                             task_done_at = None;
+                            turn_texts.clear();
                             last_asst_txt.clear();
                         }
                     }
@@ -667,6 +739,12 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         task_done_at = Some(Instant::now());
                     } else if st_val == "running" {
                         task_done_at = None;
+                    }
+                } else if evn != "agent.status" {
+                    if turn_tool_evs.len() < 4 {
+                        if let Some(ev_hit) = detect_local_video_tool_event(evn, pl) {
+                            turn_tool_evs.push(ev_hit);
+                        }
                     }
                 }
             }
@@ -684,6 +762,29 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     if let Ok((200, _, hb)) = conn.request("GET", &hist_path, &[], Duration::from_secs(10)).await {
                         if let Ok(hv) = serde_json::from_slice::<Value>(&hb) {
                             if let Some(evs) = hv.pointer("/result/chat_events").and_then(|v| v.as_array()) {
+                                for hev in evs {
+                                    let hevn = hev
+                                        .get("event_name")
+                                        .or_else(|| hev.get("event"))
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("");
+                                    if hevn == "message.assistant" {
+                                        let htxt = hev
+                                            .get("display_text")
+                                            .or_else(|| hev.pointer("/payload/display_text"))
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("")
+                                            .trim();
+                                        if !htxt.is_empty() && turn_texts.last().map(|s| s.as_str()) != Some(htxt) {
+                                            turn_texts.push(htxt.to_string());
+                                        }
+                                    } else if turn_tool_evs.len() < 4 {
+                                        let hpl = hev.get("payload").unwrap_or(hev);
+                                        if let Some(ev_hit) = detect_local_video_tool_event(hevn, hpl) {
+                                            turn_tool_evs.push(ev_hit);
+                                        }
+                                    }
+                                }
                                 for cand in extract_candidates(evs, &req.expect) {
                                     if seen_paths.insert(cand.path.clone()) {
                                         if let Ok(Some(v)) = download_candidate(
@@ -710,7 +811,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         }
                     }
                     if is_daemon_idle(&mut conn).await {
-                        let clean = clean_text(&last_asst_txt, 240);
+                        let clean = clean_text(&last_asst_txt, 600);
                         if is_quota_exhausted(&last_asst_txt) {
                             result = Some(Err(("quota", format!("账号视频/媒体额度已耗尽: {clean}"))));
                         } else if is_service_busy(&last_asst_txt) {
@@ -737,6 +838,10 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 }
             }
 
+            if sub_ended {
+                break 'push;
+            }
+
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break 'push;
@@ -760,12 +865,14 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             }
                             if bc.end_body {
                                 sub_sid = None;
-                                break 'push;
+                                sub_ended = true;
+                                continue;
                             }
                         }
                         ServiceEventKind::Reset(_) => {
                             sub_sid = None;
-                            break 'push;
+                            sub_ended = true;
+                            continue;
                         }
                         _ => {}
                     }
@@ -824,6 +931,33 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 }
             }
         }
+        for rem_line in nd_buf.lines() {
+            let rem = rem_line.trim();
+            if rem.is_empty() {
+                continue;
+            }
+            if let Ok(robj) = serde_json::from_str::<Value>(rem) {
+                let revn = robj.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                let rpl = robj.get("payload").unwrap_or(&Value::Null);
+                if revn == "delta.message_done" {
+                    let rmid = rpl.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let mut rtxt = extract_done_text(rpl);
+                    if rtxt.is_empty() {
+                        if let Some(acc) = msg_texts.get(rmid) {
+                            rtxt = acc.trim().to_string();
+                        }
+                    }
+                    if !rtxt.is_empty() && turn_texts.last().map(|s| s.as_str()) != Some(rtxt.as_str()) {
+                        turn_texts.push(rtxt);
+                    }
+                } else if turn_tool_evs.len() < 4 {
+                    if let Some(ev_hit) = detect_local_video_tool_event(revn, rpl) {
+                        turn_tool_evs.push(ev_hit);
+                    }
+                }
+            }
+        }
+        turn_texts_collected = turn_texts;
     }
 
     // 2. History polling fallback if subscription ended early or failed
@@ -944,13 +1078,19 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 continue;
             };
             let cur_mid = latest.get("message_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let cur_txt = latest
-                .get("display_text")
-                .or_else(|| latest.pointer("/payload/display_text"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let cur_txt: String = asst
+                .iter()
+                .filter_map(|m| {
+                    let s = m
+                        .get("display_text")
+                        .or_else(|| m.pointer("/payload/display_text"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if s.is_empty() { None } else { Some(s) }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
             let ready = latest.get("display_text_ready").and_then(|x| x.as_bool()).unwrap_or(false);
             if cur_txt.is_empty() {
                 continue;
@@ -989,7 +1129,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 if quota_stable >= 2 && elapsed > 4.0 {
                     result = Some(Err((
                         "quota",
-                        format!("账号视频/媒体额度已耗尽: {}", clean_text(&cur_txt, 240)),
+                        format!("账号视频/媒体额度已耗尽: {}", clean_text(&cur_txt, 600)),
                     )));
                     break;
                 }
@@ -1005,7 +1145,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             }
             let settled = !is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0;
             if settled && is_daemon_idle(&mut conn).await {
-                let clean = clean_text(&cur_txt, 240);
+                let clean = clean_text(&cur_txt, 600);
                 if is_quota_exhausted(&cur_txt) {
                     result = Some(Err(("quota", format!("账号视频/媒体额度已耗尽: {clean}"))));
                 } else if is_service_busy(&cur_txt) {
@@ -1033,7 +1173,21 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
     } else {
         conn.close().await;
     }
-    result.unwrap_or_else(|| Err(("generation", "等待生成超时，未出现新的生成结果".into())))
+    match result {
+        Some(Ok(mut v)) => {
+            if let Some(obj) = v.as_object_mut() {
+                if !turn_texts_collected.is_empty() {
+                    obj.insert("turn_text".into(), Value::String(turn_texts_collected.join(" ")));
+                }
+                if !turn_tool_evs.is_empty() {
+                    obj.insert("tool_evidence".into(), Value::String(turn_tool_evs.join(" | ")));
+                }
+            }
+            Ok(v)
+        }
+        Some(Err((k, m))) => Err((k, m, true)),
+        None => Err(("generation", "等待生成超时，未出现新的生成结果".into(), true)),
+    }
 }
 
 async fn cleanup_uploads(conn: &mut NoiseConn, paths: &[String]) {
@@ -1094,7 +1248,7 @@ async fn run_chat_stream(
     };
 
     let init_sid = Uuid::new_v4().to_string();
-    let session_id = match post_chat_stream(
+    let (session_id, _) = match post_chat_stream(
         &st,
         &mut conn,
         &req.account_id,
@@ -1102,11 +1256,12 @@ async fn run_chat_stream(
         req.proxy.as_ref(),
         &items,
         &init_sid,
+        false,
     )
     .await
     {
         Ok(s) => s,
-        Err((kind, msg)) => {
+        Err((kind, msg, _)) => {
             cleanup_uploads(&mut conn, &uploaded_paths).await;
             conn.close().await;
             let _ = send_ndjson(&tx, json!({"type": "error", "error_kind": kind, "message": msg})).await;
@@ -1368,5 +1523,36 @@ mod tests {
             }
         });
         assert!(is_health_payload_idle(&truly_idle));
+    }
+
+    #[test]
+    fn test_one_send_request_and_error_resp_sent_flag() {
+        let req_default: GenerateReq = serde_json::from_value(json!({
+            "account_id": "acc1",
+            "creds": {"vm_id": "v1", "token": "t1"},
+            "prompt": "hi",
+            "media_dir": "/tmp"
+        }))
+        .unwrap();
+        assert!(!req_default.one_send);
+
+        let req_strict: GenerateReq = serde_json::from_value(json!({
+            "account_id": "acc1",
+            "creds": {"vm_id": "v1", "token": "t1"},
+            "prompt": "hi",
+            "media_dir": "/tmp",
+            "one_send": true
+        }))
+        .unwrap();
+        assert!(req_strict.one_send);
+
+        let err_val = serde_json::to_value(ErrorResp {
+            ok: false,
+            error_kind: "generation".into(),
+            message: "pre-send fail".into(),
+            sent: false,
+        })
+        .unwrap();
+        assert_eq!(err_val.get("sent").and_then(|v| v.as_bool()), Some(false));
     }
 }

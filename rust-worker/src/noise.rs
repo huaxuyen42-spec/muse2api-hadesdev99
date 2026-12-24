@@ -1,8 +1,11 @@
 //! Async Noise_XX_25519_AESGCM_SHA256 WebSocket client over direct, HTTP CONNECT, or SOCKS5 proxy.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -10,7 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -50,8 +53,53 @@ pub struct NoiseCreds {
     pub notary_token: String,
 }
 
+pub enum WsIo {
+    Tls(Box<TlsStream<TcpStream>>),
+    Plain(TcpStream),
+}
+
+impl AsyncRead for WsIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            WsIo::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            WsIo::Plain(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for WsIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            WsIo::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            WsIo::Plain(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            WsIo::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            WsIo::Plain(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            WsIo::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            WsIo::Plain(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
 pub struct NoiseConn {
-    ws: WebSocketStream<TlsStream<TcpStream>>,
+    ws: WebSocketStream<WsIo>,
     noise: snow::TransportState,
     stream_id: u64,
     assemblies: HashMap<u64, (usize, HashMap<usize, Vec<u8>>)>,
@@ -251,20 +299,36 @@ impl NoisePool {
         creds: &NoiseCreds,
         proxy: Option<&ProxyConfig>,
     ) -> Result<NoiseConn, String> {
-        let target_host = "hatch.metaaivm.com";
+        let base_ws = std::env::var("MUSE2API_NOISE_WS_URL")
+            .ok()
+            .filter(|s| {
+                s.starts_with("ws://127.0.0.1:")
+                    || s.starts_with("ws://localhost:")
+                    || s.starts_with("wss://")
+            })
+            .unwrap_or_else(|| "wss://hatch.metaaivm.com/v1/noise".to_string());
+        let mut url = Url::parse(&base_ws).map_err(|e| format!("ws url invalid: {e}"))?;
+        let use_tls = url.scheme() == "wss";
+        let target_host = url.host_str().unwrap_or("hatch.metaaivm.com").to_string();
+        let target_port = url
+            .port_or_known_default()
+            .unwrap_or(if use_tls { 443 } else { 80 });
         let tcp = self
-            .connect_tcp_through_proxy(target_host, 443, proxy)
+            .connect_tcp_through_proxy(&target_host, target_port, proxy)
             .await?;
         let _ = tcp.set_nodelay(true);
 
-        let server_name = ServerName::try_from(target_host)
-            .map_err(|e| format!("tls server name invalid: {e}"))?;
-        let tls_stream = timeout(Duration::from_secs(20), self.tls.connect(server_name, tcp))
-            .await
-            .map_err(|_| "proxy_err: TLS handshake timed out".to_string())?
-            .map_err(|e| format!("tls handshake failed: {e}"))?;
-
-        let mut url = Url::parse("wss://hatch.metaaivm.com/v1/noise").unwrap();
+        let io = if use_tls {
+            let server_name = ServerName::try_from(target_host)
+                .map_err(|e| format!("tls server name invalid: {e}"))?;
+            let tls_stream = timeout(Duration::from_secs(20), self.tls.connect(server_name, tcp))
+                .await
+                .map_err(|_| "proxy_err: TLS handshake timed out".to_string())?
+                .map_err(|e| format!("tls handshake failed: {e}"))?;
+            WsIo::Tls(Box::new(tls_stream))
+        } else {
+            WsIo::Plain(tcp)
+        };
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("vm_id", &creds.vm_id);
@@ -291,7 +355,7 @@ impl NoisePool {
         );
         hdrs.insert("Accept-Language", "en-US,en;q=0.9".parse().unwrap());
 
-        let (mut ws, _) = timeout(Duration::from_secs(20), client_async(req, tls_stream))
+        let (mut ws, _) = timeout(Duration::from_secs(20), client_async(req, io))
             .await
             .map_err(|_| "ws handshake timed out".to_string())?
             .map_err(|e| format!("ws handshake failed: {e}"))?;
@@ -519,6 +583,16 @@ impl NoiseConn {
         wait: Duration,
     ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
         let sid = self.send_req(verb, path, body).await?;
+        self.await_response(sid, verb, path, wait).await
+    }
+
+    pub async fn await_response(
+        &mut self,
+        sid: u64,
+        verb: &str,
+        path: &str,
+        wait: Duration,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
         let deadline = Instant::now() + wait;
         let mut status = 0u16;
         let mut headers = Vec::new();

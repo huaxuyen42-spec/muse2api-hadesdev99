@@ -225,25 +225,29 @@ def _prepare_refs_payload(engine, refs: list[str]) -> list[dict]:
     return out
 
 
-def _raise_worker_error(kind: str, message: str):
+def _raise_worker_error(kind: str, message: str, sent: bool | None = None):
     from engine import (
         MuseAuthError, MuseGenerationError, MuseModelRefusalError,
         MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError,
     )
     from noise_client import NoiseFallbackError
     if kind == "auth":
-        raise MuseAuthError(message)
-    if kind == "proxy":
-        raise MuseProxyError(message)
-    if kind == "quota":
-        raise MuseQuotaExhaustedError(message)
-    if kind == "busy":
-        raise MuseServiceBusyError(message)
-    if kind == "refusal":
-        raise MuseModelRefusalError(message)
-    if kind == "fallback":
-        raise NoiseFallbackError(message)
-    raise MuseGenerationError(message)
+        exc: Exception = MuseAuthError(message)
+    elif kind == "proxy":
+        exc = MuseProxyError(message)
+    elif kind == "quota":
+        exc = MuseQuotaExhaustedError(message)
+    elif kind == "busy":
+        exc = MuseServiceBusyError(message)
+    elif kind == "refusal":
+        exc = MuseModelRefusalError(message)
+    elif kind == "fallback":
+        exc = NoiseFallbackError(message)
+    else:
+        exc = MuseGenerationError(message)
+    if sent is not None:
+        exc.flowkit_sent = bool(sent)
+    raise exc
 
 
 def generate_via_rust(
@@ -254,6 +258,9 @@ def generate_via_rust(
     timeout: float,
     reference_images: list[str],
     on_progress=None,
+    *,
+    one_send: bool = False,
+    on_send=None,
 ) -> dict:
     """Delegate Noise generate + push subscribe + disk download to Rust worker."""
     refs_payload = _prepare_refs_payload(client.engine, reference_images)
@@ -275,17 +282,33 @@ def generate_via_rust(
         "timeout": max(5.0, float(timeout)),
         "media_dir": client.engine.cfg.media_dir,
         "refs": refs_payload,
+        "one_send": bool(one_send),
     }
-    resp = _get_session().post(
-        f"{worker_url(client.engine.cfg)}/v1/generate",
-        json=payload,
-        timeout=max(30.0, float(timeout) + 30.0),
-    )
-    resp.raise_for_status()
+    try:
+        resp = _get_session().post(
+            f"{worker_url(client.engine.cfg)}/v1/generate",
+            json=payload,
+            timeout=max(30.0, float(timeout) + 30.0),
+        )
+        resp.raise_for_status()
+    except requests.Timeout as exc:
+        if one_send and on_send:
+            on_send()
+        err = RuntimeError(f"Rust worker HTTP timeout: {exc}")
+        err.flowkit_sent = True if one_send else None
+        raise err from None
     data = resp.json()
     if data.get("ok"):
+        if on_send:
+            on_send()
         return data["result"]
-    _raise_worker_error(str(data.get("error_kind") or "generation"), str(data.get("message") or "Rust worker error"))
+    if data.get("sent") is True and on_send:
+        on_send()
+    _raise_worker_error(
+        str(data.get("error_kind") or "generation"),
+        str(data.get("message") or "Rust worker error"),
+        sent=data.get("sent"),
+    )
 
 
 def chat_stream_via_rust(

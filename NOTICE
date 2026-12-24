@@ -1,0 +1,29 @@
+Muse2API HadesDev99 — FlowKit Multi-Provider Compatible Edition
+================================================================
+
+Upstream Attribution
+--------------------
+This repository is a fork and derivative work based on:
+  - Project: HadesDev99/muse2api
+  - URL: https://github.com/HadesDev99/muse2api
+  - License: MIT License
+  - Copyright: Copyright (c) 2026 MUSE2API Authors
+
+Original MIT License notice and copyright statement are preserved verbatim in
+the `LICENSE` file at the root of this repository.
+
+Summary of Modifications in This Fork
+-------------------------------------
+1. Added `flowkit_compat.py` and wiring in `app.py`, `engine.py`, `noise_client.py`,
+   `rust_bridge.py`, and `rust-worker/src/*` to implement FlowKit Multi-Provider
+   video generation contract (`/v1/videos`, `Idempotency-Key`, pinned `account_id`,
+   `one_send` non-failover post-send semantics, `/admin/tasks/lookup`, and
+   `/admin/accounts` video-limit state & quota refresh routes).
+2. Added multilingual (`VI / EN / ZH`) hourly (`1h`), daily (`24h`), weekly (`168h`)
+   video limit classification and turn-evidence validation while preserving original
+   user video prompts untouched.
+3. Added `tools/migrate_muse_accounts.py` and `tests/test_migrate_muse_accounts.py`
+   for safe bidirectional account migration and data-preserving rollback between
+   Muse2API Classic (`accounts.json`) and HadesDev99 (`muse2api.db`).
+4. Added Vietnamese installation, configuration, migration, and FlowKit integration
+   documentation in `README.md` and updated `.env.example` / `.gitignore` defaults.
