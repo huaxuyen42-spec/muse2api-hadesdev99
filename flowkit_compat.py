@@ -147,10 +147,10 @@ _WEEKLY_VIDEO_LIMIT_RE = re.compile(
     rf"|\b(?:chạm|đạt|hết|vượt|đầy|(?:(?:đang|vẫn(?:\s+đang)?|tạm|bị)\s+)?chặn(?:\s+(?:theo|bởi|do|vì))?|bị)\s+(?:(?:đến|mức|ngưỡng)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh|dựng)\s+)?video\s+{_VI_WEEKLY_WINDOW}\b"
     rf"|\b{_VI_VIDEO_SUBJ}\s+{_VI_WEEKLY_WINDOW}\b"
     rf"|\b(?:giới\s+hạn|hạn\s+mức)\s+(?:(?:tạo|sinh|dựng)\s+)?video\s+{_VI_WEEKLY_WINDOW}\s+(?:(?:vẫn\s+)?(?:đã|đang|còn|vẫn)\s+(?:hết|đạt|chạm|đầy|bị\s+chặn)|(?:vẫn\s+)?chưa\s+(?:được\s+)?mở(?:\s+lại)?)\b"
-    r"|(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,16}(?:已达|已用完|耗尽|达到上限|用完|已满|受限|拦截|限制|阻止|挡住|卡住)"
-    r"|被\s*(?:过去|最近|近)?\s*(?:每周|每週|本周|本週|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,12}(?:拦截|限制|阻止|挡住|卡住|拒绝)"
-    r"|(?:已达|达到|触达|超出|仍是|还是|依然是|仍处于|处于|卡在)[^。！？!?\n]{0,12}(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额)+"
-    r"|(?:视频|影片)(?:生成)?(?:系统|服务|功能)?(?:次数|额度|限额|配额)?\s*(?:已达|达到|触达|超出|已到|已用完|耗尽)\s*(?:过去|最近|近)?\s*(?:7\s*天|七天|每周|每週|本周|本週)(?:的)?(?:(?:视频|影片)(?:生成)?)?(?:上限|限额|额度|次数)"
+    r"|(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:(?:视频|影片)(?:生成)?|生成)(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,16}(?:已达|已用完|已用尽|耗尽|达到上限|用完|用尽|已满|受限|拦截|限制|阻止|挡住|卡住)"
+    r"|被\s*(?:过去|最近|近)?\s*(?:每周|每週|本周|本週|7\s*天|七天)(?:的)?(?:(?:视频|影片)(?:生成)?|生成)(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,12}(?:拦截|限制|阻止|挡住|卡住|拒绝)"
+    r"|(?:已达|达到|触达|超出|仍是|还是|依然是|仍处于|处于|卡在)[^。！？!?\n]{0,12}(?:每周|每週|本周|本週|(?:过去|最近|近)\s*7\s*天|7\s*天|七天)(?:的)?(?:(?:视频|影片)(?:生成)?|生成)(?:次数|额度|限额|上限|配额)+"
+    r"|(?:视频|影片)(?:生成)?(?:系统|服务|功能)?(?:次数|额度|限额|配额)?\s*(?:已达|达到|触达|超出|已到|已用完|已用尽|耗尽|用尽)\s*(?:过去|最近|近)?\s*(?:7\s*天|七天|每周|每週|本周|本週)(?:的)?(?:(?:视频|影片)(?:生成)?)?(?:上限|限额|额度|次数)"
     r")",
     re.I,
 )
@@ -166,8 +166,8 @@ _DAILY_VIDEO_LIMIT_RE = re.compile(
     r"|\b(?:rolling\s+)?24[- ]?h(?:our)?\s+video\s+(?:generation\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exhausted|exceeded)\b"
     r"|\bblocked\s+video\s+generation\s+pending\s+24[- ]?hour\s+limit\s+reset\b"
     r"|\bhave\s+reached\s+your\s+daily\s+video\s+limit\b"
-    r"|(?:滚动\s*24\s*小时|每日|每天|今日|今天|24\s*小时)(?:的)?(?:视频|影片)?(?:生成)?(?:次数|额度|限额|上限|配额)[^。！？!?\n]{0,18}(?:已达|已用完|耗尽|达到上限|用完|已满|不足)"
-    r"|(?:仍是|还是|依然是|仍处于|处于)[^。！？!?\n]{0,12}(?:滚动\s*24\s*小时|每日|每天|今日|今天|24\s*小时)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额)+"
+    r"|(?:滚动\s*24\s*小时|每日|每天|今日|今天|24\s*小时)(?:的)?(?:(?:视频|影片)(?:生成)?|生成)?(?:次数|额度|限额|上限|配额)[^。！？!?\n]{0,18}(?:已达|已用完|已用尽|耗尽|达到上限|用完|用尽|已满|不足)"
+    r"|(?:仍是|还是|依然是|仍处于|处于)[^。！？!?\n]{0,12}(?:滚动\s*24\s*小时|每日|每天|今日|今天|24\s*小时)(?:的)?(?:(?:视频|影片)(?:生成)?|生成)(?:次数|额度|限额|上限|配额)+"
     r")",
     re.I,
 )
@@ -182,8 +182,8 @@ _HOURLY_VIDEO_LIMIT_RE = re.compile(
     r"|\b(?:hourly|1[- ]?h(?:our)?|60[- ]?minute)\s+video\s+(?:generation\s+)?(?:limit|quota)\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up|full)\b"
     r"|\b(?:(?:your|the|its)\s+)?(?:video\s+(?:generation\s+)?(?:system\s+)?)?(?:limit|quota)\s+for\s+the\s+(?:last|past)\s+(?:1\s+)?hour\s+(?:has\s+been\s+|is\s+)?(?:reached|exceeded|exhausted|used\s+up|full)\b"
     r"|\bvideo\s+(?:generation\s+)?(?:system\s+)?(?:has\s+)?(?:reached|hit|exceeded)\s+(?:its|the|your)\s+(?:video\s+)?(?:limit|quota)\s+(?:for|in)\s+the\s+(?:last|past)\s+(?:1\s+)?hour\b"
-    r"|(?:每小时|每小時|(?:过去|最近|近)\s*(?:1|一)\s*(?:个)?小时|1\s*小时|一小时|60\s*分钟)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,16}(?:已达|已用完|耗尽|达到上限|用完|已满|受限|拦截|限制|阻止)"
-    r"|(?:已达|达到|触达|超出|仍是|还是|依然是|仍处于|处于)[^。！？!?\n]{0,12}(?:每小时|每小時|(?:过去|最近|近)\s*(?:1|一)\s*(?:个)?小时|1\s*小时|一小时|60\s*分钟)(?:的)?(?:视频|影片)(?:生成)?(?:次数|额度|限额|上限|配额)+"
+    r"|(?:每小时|每小時|(?:过去|最近|近)\s*(?:1|一)\s*(?:个)?小时|1\s*小时|一小时|60\s*分钟)(?:的)?(?:(?:视频|影片)(?:生成)?|生成)(?:次数|额度|限额|上限|配额){1,2}[^。！？!?\n]{0,16}(?:已达|已用完|已用尽|耗尽|达到上限|用完|用尽|已满|受限|拦截|限制|阻止)"
+    r"|(?:已达|达到|触达|超出|仍是|还是|依然是|仍处于|处于)[^。！？!?\n]{0,12}(?:每小时|每小時|(?:过去|最近|近)\s*(?:1|一)\s*(?:个)?小时|1\s*小时|一小时|60\s*分钟)(?:的)?(?:(?:视频|影片)(?:生成)?|生成)(?:次数|额度|限额|上限|配额)+"
     r")",
     re.I,
 )
@@ -197,6 +197,8 @@ _SCHEDULED_TASK_RE = re.compile(
     r"|\bevery\s+3\s*hours?\b"
     r"|定时任务|(?:每日)?自动重试队列"
     r"|额度恢复后(?:(?:会|将)\s*(?:直接|自动)\s*按|(?:再|自动)\s*(?:重新)?(?:生成|重试))"
+    r"|(?:(?:我|系统)\s*)?(?:已|已经|并|且|同时|另外)\s*(?:为您|帮你|替你)?\s*(?:排期|计划|设定|设置|安排)(?:了|好)?\s*(?:约|大约|大概|在)?\s*[^。！？!?\n]{0,40}?自动[^。！？!?\n]{0,28}?(?:重试|重新生成|续生成|生成)"
+    r"|(?:并|且|同时)\s*安排(?:了|好)?\s*(?:约|大约|大概|在)?\s*[^。！？!?\n]{0,40}?(?:自动|按原(?:规格|brief|要求))[^。！？!?\n]{0,28}?(?:重试|重新生成|续生成|生成)"
     r")",
     re.I,
 )
@@ -227,7 +229,8 @@ def scheduled_task_detected(text: str | None) -> bool:
     clean = unicodedata.normalize("NFC", str(text or ""))
     clean = re.sub(
         r"(?:\bkhông\s+(?:tự(?:\s+động)?\s+)?(?:tạo\s+lịch\s+|hẹn(?:\s+tự(?:\s+động)?)?\s+(?:chạy|tạo|thử)\s+lại|tạo\s+scheduled\s+task)[^.!?\n]*"
-        r"|\bno\s+scheduled\s+task[^.!?\n]*|(?:未|没有|不再)(?:自动)?创建定时任务[^。！？\n]*)",
+        r"|\bno\s+scheduled\s+task[^.!?\n]*"
+        r"|(?:未|没有|不再|不|不会|我没有)(?:自动)?(?:创建定时任务|安排(?:稍后|自动)?重试|排期重试|自动排队或重试)[^。！？\n]*)",
         "",
         clean,
         flags=re.I,
@@ -364,6 +367,12 @@ def verify_native_video_output(media_dir: str, res: dict | None, *, model_refusa
         )
 
 
+_POST_SEND_DISCONNECT_RE = re.compile(
+    r"(?:Noise\s*(?:重连失败|轮询断连)|ACK\s+lost\s+after\s+send|send\s+uncertain|\bws\s+handshake\s+(?:failed|timed\s+out)\b)",
+    re.I,
+)
+
+
 def make_video_error_code_fn(app_mod):
     def video_error_code(exc: BaseException, sent: bool) -> str:
         """One stable FlowKit error_code per failure; post-send uncertainty never maps to NOT_SENT."""
@@ -374,6 +383,10 @@ def make_video_error_code_fn(app_mod):
             return "AUTH"
         if not sent:
             return "PROXY" if isinstance(exc, app_mod.MuseProxyError) else "NOT_SENT"
+        # Post-send transport/reconnect drop (`Noise 重连失败: ws handshake 502`, ACK lost) is
+        # uncertain because the VM already accepted `/chat/stream` -> must reconcile as UNKNOWN_AFTER_SEND!
+        if _POST_SEND_DISCONNECT_RE.search(text):
+            return "UNKNOWN_AFTER_SEND"
         if isinstance(exc, app_mod.MuseServiceBusyError) or app_mod.engine._media_service_busy(text):
             return "SERVICE_BUSY"
         if isinstance(exc, MuseVideoLimitError):

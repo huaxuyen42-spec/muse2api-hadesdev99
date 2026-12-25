@@ -888,6 +888,38 @@ class NoiseClient:
             self.close()
             raise NoiseFallbackError(f"Noise 握手失败: {type(exc).__name__}: {str(exc)[:160]}") from None
 
+    @staticmethod
+    def _startup_wait_budget_sec() -> float:
+        raw = os.environ.get("MUSE2API_NOISE_STARTUP_WAIT_MS")
+        if raw is not None:
+            try:
+                return max(0.0, min(10.0, float(raw) / 1000.0))
+            except ValueError:
+                pass
+        raw_s = os.environ.get("MUSE2API_NOISE_STARTUP_WAIT_SEC")
+        if raw_s is not None:
+            try:
+                return max(0.0, min(10.0, float(raw_s)))
+            except ValueError:
+                pass
+        return 10.0
+
+    @staticmethod
+    def _is_transient_ws_boot_err(exc: BaseException) -> bool:
+        msg = str(exc or "").lower()
+        return any(k in msg for k in ("502 bad gateway", "handshake status 502", "handshake status 503", "503 service", "handshake status 504", "504 gateway"))
+
+    def _consume_wait_budget(self, step_sec: float) -> float:
+        rem = getattr(self, "_wait_budget_left", None)
+        if rem is None:
+            rem = self._startup_wait_budget_sec()
+        if rem <= 0.01:
+            self._wait_budget_left = 0.0
+            return 0.0
+        wait_s = min(max(0.0, step_sec), rem)
+        self._wait_budget_left = max(0.0, rem - wait_s)
+        return wait_s
+
     def connect(self, reuse_pool: bool = True):
         ckey = self._cache_key()
         self._reused_conn = False
@@ -904,21 +936,31 @@ class NoiseClient:
                 self._reused_conn = True
                 return self._vm_id
 
+        steps = (1.5, 2.5, 3.5, 2.5)
+        step_idx = 0
         creds = self._fetch_credentials(force_refresh=False)
-        try:
-            self._open_ws(creds)
-            self._vm_id = creds["vm_id"]
-            return self._vm_id
-        except Exception as first_exc:
-            from engine import MuseAuthError, MuseProxyError
-            if isinstance(first_exc, (MuseAuthError, MuseProxyError)):
+        token_refreshed = False
+        while True:
+            try:
+                self._open_ws(creds)
+                self._vm_id = creds["vm_id"]
+                return self._vm_id
+            except Exception as first_exc:
+                from engine import MuseAuthError, MuseProxyError
+                if isinstance(first_exc, (MuseAuthError, MuseProxyError)):
+                    raise
+                if self._is_transient_ws_boot_err(first_exc):
+                    wait_s = self._consume_wait_budget(steps[min(step_idx, len(steps) - 1)])
+                    if wait_s > 0.01:
+                        step_idx += 1
+                        time.sleep(wait_s)
+                        continue
+                if not token_refreshed:
+                    token_refreshed = True
+                    invalidate_token_cache(self.account_id)
+                    creds = self._fetch_credentials(force_refresh=True)
+                    continue
                 raise
-            # Cached token may have expired; retry once with a fresh token.
-            invalidate_token_cache(self.account_id)
-            creds = self._fetch_credentials(force_refresh=True)
-            self._open_ws(creds)
-            self._vm_id = creds["vm_id"]
-            return self._vm_id
 
     def release_to_pool(self):
         """Return a healthy, clean Noise connection to the warm pool for reuse."""
@@ -962,8 +1004,10 @@ class NoiseClient:
             self._reused_conn = False
             self.connect(reuse_pool=False)
             reused = False
-        max_tries = 1 if one_send else 2
-        for attempt in range(max_tries):
+        startup_steps = (1.5, 2.5, 3.5, 2.5)
+        startup_idx = 0
+        stale_retried = False
+        while True:
             transmitted = False
             try:
                 body_bytes = json.dumps({"items": items, "session_id": session_id}).encode("utf-8")
@@ -1005,7 +1049,14 @@ class NoiseClient:
                     raise TimeoutError("Noise request POST /chat/stream timed out")
                 body = b"".join(chunks)
                 if status not in (200, 201, 202):
-                    msg = f"Noise /chat/stream HTTP {status}: {body.decode('utf-8', 'replace')[:240]}"
+                    body_str = body.decode("utf-8", "replace")
+                    if status == 502 and "startup_not_ready" in body_str:
+                        wait_s = self._consume_wait_budget(startup_steps[min(startup_idx, len(startup_steps) - 1)])
+                        if wait_s > 0.01:
+                            startup_idx += 1
+                            time.sleep(wait_s)
+                            continue
+                    msg = f"Noise /chat/stream HTTP {status}: {body_str[:240]}"
                     if status == 401:
                         raise MuseAuthError(msg)
                     if one_send:
@@ -1030,7 +1081,8 @@ class NoiseClient:
             except Exception as exc:
                 if transmitted and on_send:
                     on_send()
-                if not one_send and not transmitted and attempt == 0 and reused:
+                if not one_send and not transmitted and not stale_retried and reused:
+                    stale_retried = True
                     self.close()
                     self._reused_conn = False
                     self.connect(reuse_pool=False)
@@ -1714,7 +1766,8 @@ class NoiseClient:
                         log.warning("Noise 订阅流中断 (%s)，切回历史轮询恢复会话 %s", type(exc).__name__, session_id[:8])
                         sub_sid = None
                         self.close()
-                        if self._sleep_cancelable(1.0, stop_event):
+                        wait_sub = self._consume_wait_budget(1.0)
+                        if wait_sub > 0.01 and self._sleep_cancelable(wait_sub, stop_event):
                             raise MuseGenerationError("客户端已断开连接，终止生成任务")
                         try:
                             self.connect(reuse_pool=False)
@@ -1771,7 +1824,8 @@ class NoiseClient:
                         raise MuseGenerationError(f"Noise 轮询断连 ({type(exc).__name__}): {str(exc)[:140]}") from None
                     log.warning("Noise 轮询中断，第 %d 次重连并恢复会话 %s", reconnects, session_id[:8])
                     self.close()
-                    if self._sleep_cancelable(1.5, stop_event):
+                    wait_poll = self._consume_wait_budget(1.5)
+                    if wait_poll > 0.01 and self._sleep_cancelable(wait_poll, stop_event):
                         raise MuseGenerationError("客户端已断开连接，终止生成任务")
                     try:
                         self.connect(reuse_pool=False)

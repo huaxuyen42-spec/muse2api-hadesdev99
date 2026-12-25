@@ -34,7 +34,7 @@ use crate::media::{
     extract_done_text, is_media_status_pending, is_quota_exhausted, is_service_busy,
     media_refusal_text, pick_ext, Candidate, VIDEO_EXTS,
 };
-use crate::noise::{NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
+use crate::noise::{startup_wait_budget, NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
 use crate::proto::ServiceEventKind;
 
 const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
@@ -358,6 +358,10 @@ async fn download_candidate(
     })))
 }
 
+fn is_startup_not_ready_502(code: u16, body: &[u8]) -> bool {
+    code == 502 && String::from_utf8_lossy(body).contains("startup_not_ready")
+}
+
 async fn post_chat_stream(
     state: &AppState,
     conn: &mut NoiseConn,
@@ -367,6 +371,8 @@ async fn post_chat_stream(
     items: &[Value],
     session_id: &str,
     one_send: bool,
+    wait_budget: &mut Duration,
+    hard_deadline: Instant,
 ) -> Result<(String, bool), (&'static str, String, bool)> {
     let payload = json!({ "items": items, "session_id": session_id }).to_string();
     if one_send && conn.reused {
@@ -374,7 +380,7 @@ async fn post_chat_stream(
         if conn.probe_alive(Duration::from_secs(4)).await.is_err() {
             let fresh = state
                 .pool
-                .checkout(account_id, proxy, creds, false)
+                .checkout_with_startup_wait(account_id, proxy, creds, false, wait_budget, hard_deadline)
                 .await
                 .map_err(|ce| {
                     let (k, m) = classify_conn_err(&ce, proxy.is_some());
@@ -384,14 +390,17 @@ async fn post_chat_stream(
             old.close().await;
         }
     }
-    let max_attempts = if one_send { 1 } else { 2 };
-    for attempt in 0..max_attempts {
+    let startup_steps_ms = [1500u64, 2500, 3500, 2500];
+    let mut startup_step_idx = 0usize;
+    let mut stale_retry_used = false;
+    loop {
         let sid = match conn.send_req("POST", "/chat/stream", payload.as_bytes()).await {
             Ok(s) => s,
             Err(e) => {
                 // If send_req timed out, frames may already have hit the wire -> uncertain when one_send.
                 let may_have_transmitted = e.contains("timed out");
-                if !one_send && !may_have_transmitted && attempt == 0 && conn.reused {
+                if !one_send && !may_have_transmitted && !stale_retry_used && conn.reused {
+                    stale_retry_used = true;
                     match state.pool.checkout(account_id, proxy, creds, false).await {
                         Ok(fresh) => {
                             let old = std::mem::replace(conn, fresh);
@@ -411,10 +420,28 @@ async fn post_chat_stream(
                 return Err((k, m, may_have_transmitted));
             }
         };
-        // Frames were written to the encrypted WebSocket -> prompt is now sent (or in-flight).
+        // Frames were written to the encrypted WebSocket -> wait for daemon response.
         match conn.await_response(sid, "POST", "/chat/stream", Duration::from_secs(30)).await {
             Ok((code, _, body)) => {
                 if !matches!(code, 200 | 201 | 202) {
+                    // Explicit HTTP 502 `startup_not_ready` proves the VM daemon had not started
+                    // chat.stream yet (0 bytes accepted, 0 turn created). Wait boundedly within
+                    // `wait_budget` and retry with the same session_id; never retry on drop/EOF.
+                    let now = Instant::now();
+                    if is_startup_not_ready_502(code, &body) && !wait_budget.is_zero() && now < hard_deadline {
+                        let rem = hard_deadline.saturating_duration_since(now);
+                        let wait = Duration::from_millis(
+                            startup_steps_ms[startup_step_idx.min(startup_steps_ms.len() - 1)],
+                        )
+                        .min(*wait_budget)
+                        .min(rem);
+                        if !wait.is_zero() {
+                            *wait_budget = wait_budget.saturating_sub(wait);
+                            startup_step_idx += 1;
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                    }
                     let kind = if code == 401 {
                         "auth"
                     } else if one_send {
@@ -441,7 +468,8 @@ async fn post_chat_stream(
                 return Ok((session_id.to_string(), true));
             }
             Err(e) => {
-                if !one_send && attempt == 0 && conn.reused {
+                if !one_send && !stale_retry_used && conn.reused {
+                    stale_retry_used = true;
                     match state.pool.checkout(account_id, proxy, creds, false).await {
                         Ok(fresh) => {
                             let old = std::mem::replace(conn, fresh);
@@ -462,7 +490,6 @@ async fn post_chat_stream(
             }
         }
     }
-    Err(("fallback", "chat/stream retries exhausted".into(), false))
 }
 
 async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -506,6 +533,7 @@ impl Drop for ActiveGuard {
 
 async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'static str, String, bool)> {
     let deadline = Instant::now() + Duration::from_secs_f64(req.timeout.max(5.0));
+    let mut wait_budget = startup_wait_budget();
     let media_dir = PathBuf::from(&req.media_dir);
     tokio::fs::create_dir_all(&media_dir)
         .await
@@ -513,7 +541,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
 
     let mut conn = st
         .pool
-        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
+        .checkout_with_startup_wait(&req.account_id, req.proxy.as_ref(), &req.creds, true, &mut wait_budget, deadline)
         .await
         .map_err(|e| {
             let (k, m) = classify_conn_err(&e, req.proxy.is_some());
@@ -538,6 +566,8 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
         &items,
         &init_sid,
         req.one_send,
+        &mut wait_budget,
+        deadline,
     )
     .await
     {
@@ -911,7 +941,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             Ok(None) => continue,
                             Err(_) => {
                                 sub_sid = None;
-                                if let Ok(fresh) = st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
+                                if let Ok(fresh) = st
+                                    .pool
+                                    .checkout_with_startup_wait(&req.account_id, req.proxy.as_ref(), &req.creds, false, &mut wait_budget, deadline)
+                                    .await
+                                {
                                     let old = std::mem::replace(&mut conn, fresh);
                                     old.close().await;
                                 }
@@ -923,7 +957,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 }
                 Err(_) => {
                     sub_sid = None;
-                    if let Ok(fresh) = st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
+                    if let Ok(fresh) = st
+                        .pool
+                        .checkout_with_startup_wait(&req.account_id, req.proxy.as_ref(), &req.creds, false, &mut wait_budget, deadline)
+                        .await
+                    {
                         let old = std::mem::replace(&mut conn, fresh);
                         old.close().await;
                     }
@@ -998,8 +1036,16 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         result = Some(Err(("generation", format!("Noise 轮询断连: {e}"))));
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(2000)).await;
-                    match st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
+                    let poll_wait = Duration::from_millis(1500).min(wait_budget);
+                    if !poll_wait.is_zero() {
+                        wait_budget = wait_budget.saturating_sub(poll_wait);
+                        tokio::time::sleep(poll_wait).await;
+                    }
+                    match st
+                        .pool
+                        .checkout_with_startup_wait(&req.account_id, req.proxy.as_ref(), &req.creds, false, &mut wait_budget, deadline)
+                        .await
+                    {
                         Ok(fresh) => {
                             let old = std::mem::replace(&mut conn, fresh);
                             old.close().await;
@@ -1007,10 +1053,11 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             continue;
                         }
                         Err(ce) => {
-                            if reconnects >= 4 || Instant::now() >= deadline {
+                            if reconnects >= 4 || wait_budget.is_zero() || Instant::now() >= deadline {
                                 result = Some(Err(("generation", format!("Noise 重连失败: {ce}"))));
                                 break;
                             }
+                            first_poll = true;
                             continue;
                         }
                     }
@@ -1225,9 +1272,10 @@ async fn run_chat_stream(
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) {
     let deadline = Instant::now() + Duration::from_secs_f64(req.timeout.max(5.0));
+    let mut wait_budget = startup_wait_budget();
     let mut conn = match st
         .pool
-        .checkout(&req.account_id, req.proxy.as_ref(), &req.creds, true)
+        .checkout_with_startup_wait(&req.account_id, req.proxy.as_ref(), &req.creds, true, &mut wait_budget, deadline)
         .await
     {
         Ok(c) => c,
@@ -1257,6 +1305,8 @@ async fn run_chat_stream(
         &items,
         &init_sid,
         false,
+        &mut wait_budget,
+        deadline,
     )
     .await
     {

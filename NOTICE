@@ -20,8 +20,9 @@ Summary of Modifications in This Fork
    `one_send` non-failover post-send semantics, `/admin/tasks/lookup`, and
    `/admin/accounts` video-limit state & quota refresh routes).
 2. Added multilingual (`VI / EN / ZH`) hourly (`1h`), daily (`24h`), weekly (`168h`)
-   video limit classification and turn-evidence validation while preserving original
-   user video prompts untouched.
+   video limit & `Scheduled Task` classification, bounded `<= 10s` cold-VM Noise startup/reconnect
+   wait (`MUSE2API_NOISE_STARTUP_WAIT_MS`), post-send WS disconnect `UNKNOWN_AFTER_SEND`
+   fencing, and turn-evidence validation while preserving original user video prompts untouched.
 3. Added `tools/migrate_muse_accounts.py` and `tests/test_migrate_muse_accounts.py`
    for safe bidirectional account migration and data-preserving rollback between
    Muse2API Classic (`accounts.json`) and HadesDev99 (`muse2api.db`).

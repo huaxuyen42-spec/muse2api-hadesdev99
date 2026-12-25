@@ -12,7 +12,8 @@ Thay vì mở nhiều tiến trình trình duyệt Chromium tốn hàng GB RAM k
 - **Tương thích hợp đồng FlowKit Multi-Provider (`flowkit_compat.py`):**
   - Hỗ trợ đầy đủ `POST /v1/videos` (`Idempotency-Key`, ghim cứng `account_id`, `one_send` chống tự xoay tài khoản ngầm sau khi gửi), `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `POST /admin/tasks/lookup`, `GET /admin/accounts`, `POST /admin/accounts/quota-refresh` và mở khóa hạn mức `POST /admin/accounts/{id}/video-limit/clear`.
   - **Bảo toàn nguyên văn prompt gốc** của người dùng (`0` tự ý sửa/chèn prompt).
-  - Nhận diện chính xác hạn mức tạo video đa ngôn ngữ (`VI / EN / ZH`): hạn mức giờ (`HOURLY_VIDEO_LIMIT` — `1h`), ngày (`LIMIT_REACHED` — `24h`), tuần (`WEEKLY_VIDEO_LIMIT` — `168h` cố định), giới hạn vùng (`REFUSAL_REGION`) và lỗi trước khi gửi (`NOT_SENT`, không trừ quota).
+  - Nhận diện chính xác hạn mức tạo video đa ngôn ngữ (`VI / EN / ZH`): hạn mức giờ (`HOURLY_VIDEO_LIMIT` — `1h`), ngày (`LIMIT_REACHED` — `24h`), tuần (`WEEKLY_VIDEO_LIMIT` — `168h` cố định, bao gồm các biến thể `"近 7 天的生成额度已用完"` / `"已用尽"`), giới hạn vùng (`REFUSAL_REGION`), `Scheduled Task` tiếng Trung (`安排...自动...重试` / `并安排了约`), lỗi trước khi gửi (`NOT_SENT`, không trừ quota) và đứt kết nối WebSocket sau gửi (`Noise 重连失败` / `Noise 轮询断连` -> `UNKNOWN_AFTER_SEND` để đối soát an toàn).
+  - **Chờ khởi động VM cold-boot có giới hạn (`MUSE2API_NOISE_STARTUP_WAIT_MS` `<= 10s`/attempt):** Chia sẻ một ngân sách chờ bất đồng bộ tối đa `10s` giữa bắt tay WS `502/503/504` trước gửi, phản hồi `HTTP 502 startup_not_ready` khi daemon trong VM vừa thức dậy (giữ nguyên `session_id`, tuân thủ nghiêm `one_send` không bao giờ gửi lại khi EOF/reset/timeout/mất ACK), và kết nối lại chỉ đọc (`/chat/subscribe`, `/chat/history`) sau gửi.
   - Chấp nhận mọi video AI hợp lệ từ Muse (`Lavc62` / `Lavc63`, có tiếng hoặc không tiếng); chỉ từ chối `MUSE_OUTPUT_INVALID` khi có bằng chứng cấp lượt chạy (`tool` / `assistant`) cho thấy agent tự dựng video thay thế cục bộ trong sandbox.
 - **Chạy song song hoàn toàn độc lập với Muse2API Classic (`:18610`):** Mặc định cấu hình trên cổng `127.0.0.1:18611` (Rust sidecar `127.0.0.1:18629`), tách riêng SQLite WAL (`data/muse2api.db`), pool tài khoản, trạng thái hạn mức và khóa `MUSE2API_KEY`.
 - **Công cụ chuyển đổi tài khoản 2 chiều (`tools/migrate_muse_accounts.py`):** Chuyển tài khoản an toàn giữa `Classic (data/accounts.json)` và `HadesDev99 (data/muse2api.db)` kèm chế độ `--dry-run`, chống trùng theo định danh xác thực (`id` / fingerprint cookie xác thực), bảo toàn phiên/cooldown mới hơn và hỗ trợ `rollback` bảo toàn dữ liệu phát sinh sau chuyển đổi.
@@ -184,6 +185,7 @@ Chuyển theo danh sách ID / email chỉ định hoặc chuyển toàn bộ:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest `
+  tests/test_noise_startup_wait_and_zh_regex.py `
   tests/test_flowkit_compat.py `
   tests/test_flowkit_video_contract.py `
   tests/test_video_smart_recovery.py `

@@ -128,6 +128,25 @@ fn pool_key(account_id: &str, proxy: Option<&ProxyConfig>) -> (String, String) {
     (account_id.to_string(), proxy_id)
 }
 
+pub fn is_transient_ws_boot_err(err: &str) -> bool {
+    err.starts_with("ws handshake failed:")
+        && (err.contains("502 Bad Gateway")
+            || err.contains(" 502")
+            || err.contains("503 Service")
+            || err.contains(" 503")
+            || err.contains("504 Gateway")
+            || err.contains(" 504"))
+}
+
+pub fn startup_wait_budget() -> Duration {
+    let ms = std::env::var("MUSE2API_NOISE_STARTUP_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(10_000)
+        .min(10_000);
+    Duration::from_millis(ms)
+}
+
 impl NoisePool {
     pub fn new() -> Self {
         let mut roots = rustls::RootCertStore::empty();
@@ -172,6 +191,42 @@ impl NoisePool {
             }
         }
         self.open_fresh(creds, proxy).await
+    }
+
+    pub async fn checkout_with_startup_wait(
+        &self,
+        account_id: &str,
+        proxy: Option<&ProxyConfig>,
+        creds: &NoiseCreds,
+        allow_pool: bool,
+        wait_budget: &mut Duration,
+        hard_deadline: Instant,
+    ) -> Result<NoiseConn, String> {
+        let steps_ms = [1500u64, 2500, 3500, 2500];
+        let mut step_idx = 0usize;
+        let mut try_pool = allow_pool;
+        loop {
+            match self.checkout(account_id, proxy, creds, try_pool).await {
+                Ok(c) => return Ok(c),
+                Err(e) => {
+                    try_pool = false;
+                    let now = Instant::now();
+                    if !is_transient_ws_boot_err(&e) || wait_budget.is_zero() || now >= hard_deadline {
+                        return Err(e);
+                    }
+                    let rem_dl = hard_deadline.saturating_duration_since(now);
+                    let wait = Duration::from_millis(steps_ms[step_idx.min(steps_ms.len() - 1)])
+                        .min(*wait_budget)
+                        .min(rem_dl);
+                    if wait.is_zero() {
+                        return Err(e);
+                    }
+                    *wait_budget = wait_budget.saturating_sub(wait);
+                    step_idx += 1;
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
     }
 
     pub async fn checkin(&self, account_id: &str, proxy: Option<&ProxyConfig>, mut conn: NoiseConn) {
