@@ -1,5 +1,5 @@
-"""Offline reproduction & regression tests for MUSE_VIDEO_SMART_RECOVERY on Muse Gateway DEV:
-1. Clip 46C v6 stall reproduction: multi-bubble turn (`bs.slice(base_agent_cnt)`) + auxiliary
+"""Offline reproduction & regression tests for MUSE_VIDEO_SMART_RECOVERY on Muse Gateway:
+1. Multi-bubble stall reproduction: multi-bubble turn (`bs.slice(base_agent_cnt)`) + auxiliary
    non-video attachment (`brief.md` preview image inflating `len(atts) > base_att_cnt`) must
    fast-fail in <10s instead of stalling to the 600s timeout, without aborting active renders
    or misreading older history/user prompt/sidebar.
@@ -27,13 +27,14 @@ import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("MUSE2API_HOME", tempfile.mkdtemp(prefix="m2a-smart-rec-"))
 os.environ.setdefault("MUSE2API_KEY", "test-smart-rec-key")
 
-import app
-import engine as engine_mod
-from engine import (
+from muse2api import app
+from muse2api import engine as engine_mod
+from muse2api.engine import (
     MuseEngine,
     MuseModelRefusalError,
     MuseServiceBusyError,
@@ -48,7 +49,7 @@ def _eval_wait_js_against_bubbles(
     stop: bool = False,
     tail: str = "",
     banner: str = "",
-    path: str = "/thread/clip-46c-v6",
+    path: str = "/thread/multi-bubble-weekly",
 ) -> str:
     """Simulate real browser execution of `_wait_attachment`'s status JS on `bubbles`:
     - Unpatched `engine.py` only reads `bs[bs.length-1]`.
@@ -85,8 +86,8 @@ def _eval_wait_js_against_bubbles(
     })
 
 
-def test_clip_46c_v6_brief_md_preview_and_followup_bubble_fast_fails_instead_of_600s_stall():
-    """Exact offline reproduction of Clip 46C v6 (batch 08bb48b8-0cce-441b-8d4f-0fe5533828bf):
+def test_multi_bubble_brief_md_preview_and_followup_bubble_fast_fails_instead_of_600s_stall():
+    """Exact offline reproduction of multi-bubble weekly limit + auxiliary preview attachment:
     - Thread already has 1 older bubble (`base_agent_cnt = 1`).
     - Current turn produces TWO agent bubbles:
       Bubble 1: "Bạn đã chạm giới hạn tạo video trong 7 ngày nên yêu cầu đã bị hủy, chưa có file MP4."
@@ -142,7 +143,7 @@ def test_clip_46c_v6_brief_md_preview_and_followup_bubble_fast_fails_instead_of_
             )
         elapsed = now_box[0] - t0
 
-    assert elapsed < 10.0, f"Clip 46C v6 stalled for {elapsed:.1f}s instead of fast-failing"
+    assert elapsed < 10.0, f"Multi-bubble weekly limit stalled for {elapsed:.1f}s instead of fast-failing"
     assert cm.value.limit_kind == "WEEKLY_VIDEO_LIMIT"
 
 
@@ -289,13 +290,13 @@ def test_old_history_user_prompt_and_slow_active_video_render_never_false_fail()
 @pytest.mark.parametrize(
     "sample, expected_code",
     [
-        # Real Production phrases from batch 08bb48b8 (Clip 10B v14, 22A v9, 24A v9)
+        # Subject-first Vietnamese hourly & weekly limit phrasings
         ("Video chưa tạo được vì tài khoản đã chạm giới hạn tạo video trong giờ qua.", "HOURLY_VIDEO_LIMIT"),
         ("Lần tạo này bị chặn: hệ thống tạo video đã hết giới hạn trong giờ qua, chưa có MP4.", "HOURLY_VIDEO_LIMIT"),
         ("Không thể tạo video lúc này vì hệ thống tạo video đã hết giới hạn trong 7 ngày gần nhất.", "WEEKLY_VIDEO_LIMIT"),
-        # Newly caught 3 Production weekly limit phrasings from batch 08bb48b8 audit
-        ("Video tông đơ rồng vàng này chưa tạo được — hệ thống vẫn đang chặn theo giới hạn tạo video 7 ngày.", "WEEKLY_VIDEO_LIMIT"),
-        ("Video máy cắt tóc họa tiết rồng này chưa tạo được vì giới hạn tạo video 7 ngày vẫn chưa mở, nên chưa có MP4.", "WEEKLY_VIDEO_LIMIT"),
+        # Additional Vietnamese & Chinese 7-day weekly limit phrasings
+        ("Video sản phẩm mẫu này chưa tạo được — hệ thống vẫn đang chặn theo giới hạn tạo video 7 ngày.", "WEEKLY_VIDEO_LIMIT"),
+        ("Video mẫu này chưa tạo được vì giới hạn tạo video 7 ngày vẫn chưa mở, nên chưa có MP4.", "WEEKLY_VIDEO_LIMIT"),
         ("这条视频没生成出来：已立即尝试 1 次，仍是近 7 天视频生成额度上限，不是参考图或台词的问题。", "WEEKLY_VIDEO_LIMIT"),
         # Additional VI / EN / ZH hourly, daily & weekly subject-first variants
         ("Hạn mức tạo video trong 1 giờ qua đã hết, vui lòng thử lại sau.", "HOURLY_VIDEO_LIMIT"),

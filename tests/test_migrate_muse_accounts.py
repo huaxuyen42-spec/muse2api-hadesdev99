@@ -352,15 +352,17 @@ def test_150_accounts_verified_identity_conflicts_round_trip_and_exact_rollback(
             assert acc["enabled"] is False
 
     # Verify real HadesDev99 Store loads all 160 accounts cleanly (on an isolated copy so hdb stays pristine)
-    compat_dir = Path(r"H:\temp\flowkit\muse-hadesdev99-compat")
-    if (compat_dir / "store.py").is_file():
+    repo_root = Path(__file__).resolve().parents[1]
+    src_store = repo_root / "src" / "muse2api" / "store.py"
+    if src_store.is_file():
         probe_dir = tmp_path / "hades_probe_copy" / "data"
         probe_dir.mkdir(parents=True, exist_ok=True)
         probe_db = probe_dir / "muse2api.db"
         probe_db.write_bytes(hdb.read_bytes())
         probe_code = (
             "import json, sys; from types import SimpleNamespace; "
-            f"sys.path.insert(0, {str(compat_dir)!r}); import store as hstore; "
+            f"sys.path.insert(0, {str(repo_root / 'src')!r}); "
+            "from muse2api import store as hstore; "
             f"cfg = SimpleNamespace(data_dir={str(probe_dir)!r}, sqlite_path={str(probe_db)!r}, "
             f"accounts_file={str(probe_dir / 'accounts.json')!r}, tasks_file={str(probe_dir / 'tasks.json')!r}, max_tasks=500); "
             "s = hstore.Store(cfg); items = s.list_accounts(); s._db.close(); "

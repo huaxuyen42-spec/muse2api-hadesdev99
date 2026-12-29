@@ -5,6 +5,7 @@ rust-worker/target/
 *$py.class
 *.so
 .Python
+.venv/
 env/
 venv/
 ENV/
@@ -33,25 +34,36 @@ wheels/
 # Runtime & User Data
 data/accounts.json
 data/proxies.json
+data/proxy-settings.json
 data/admin_auth.json
 data/wireguard/
+data/tunnel.json
+data/tunnel-cf/
+data/bin/
 data/tasks.json
 data/muse2api.db*
+*.db
+*.db-wal
+*.db-shm
 *.accounts.backup.json
 data/*.accounts.backup.json
 data/.installed_sha
 data/debug-*.json
 data/tmp*
+data/ref_spool/
 data/media/*
 !data/media/.gitkeep
 data/downloads/*
 data/thumbnails/
 data/auto_import_errors/
 !data/downloads/.gitkeep
-# Tài khoản email tạm thời (chứa mật khẩu rõ để nhận mã xác minh đăng nhập muse.ai) — tuyệt đối không commit
+# Tài khoản email tạm thời (chứa mật khẩu rõ để nhận mã xác minh đăng nhập muse.ai), tuyệt đối không commit
 data/mail_accounts.txt
 chrome-profile/
 muse2api-profiles/
+profiles/
+logs/
+tmp/
 
 # Logs & Backups
 *.log
@@ -71,8 +83,9 @@ Thumbs.db
 *.tar.gz
 *.tar
 
-# Independent generation queue settings
+# Independent generation queue & runtime settings
 data/generation-queue.json
+data/runtime-settings.json
 
 # Desktop app build artifacts
 desktop/.build/
@@ -85,15 +98,3 @@ desktop/src-tauri/gen/
 web/node_modules/
 web/dist/
 
-# Virtualenvs, local profiles, logs & temp directories
-.venv/
-.pytest_cache/
-.env.*
-!.env.example
-data/*.db*
-data/*.sqlite*
-logs/
-profiles/
-tmp/
-tmp_build/
-acceptance_videos/

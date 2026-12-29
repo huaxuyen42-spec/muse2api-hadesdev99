@@ -16,13 +16,15 @@ import { Label } from "@/components/ui/label"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
-import type { TextKey } from "@/lib/i18n"
-import type { ProxyPoolResponse } from "@/lib/types"
+import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
+import type { Lang, ProxyPoolResponse } from "@/lib/types"
 
 interface AddProxyDialogProps {
   open: boolean
   wireproxyAvailable: boolean
   portRange: [number, number]
+  lang: Lang
   api: ApiFn
   tr: (key: TextKey, vars?: Record<string, string | number>) => string
   onOpenChange: (open: boolean) => void
@@ -33,12 +35,17 @@ export function AddProxyDialog({
   open,
   wireproxyAvailable,
   portRange,
+  lang,
   api,
   tr,
   onOpenChange,
   onApplied,
 }: AddProxyDialogProps) {
-  const [tab, setTab] = useState<"wg" | "url">("wg")
+  const [tab, setTab] = usePersistedState<"wg" | "url">(
+    "muse2api_add_proxy_tab",
+    "wg",
+    (v): v is "wg" | "url" => v === "wg" || v === "url"
+  )
   const [wgFiles, setWgFiles] = useState<File[]>([])
   const [wgText, setWgText] = useState("")
   const [wgName, setWgName] = useState("")
@@ -46,6 +53,34 @@ export function AddProxyDialog({
   const [urlName, setUrlName] = useState("")
   const [busy, setBusy] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
+
+  const reportImportResult = (r: ProxyPoolResponse) => {
+    const autoBad = r.auto_disabled_count || 0
+    const tested = r.tested_count || 0
+    const ok = r.ok_count || 0
+    if (autoBad > 0) {
+      const singleProxy = r.proxy || r.added?.[0]
+      const singleErr =
+        tested === 1 && singleProxy?.status?.error
+          ? translateServerMessage(singleProxy.status.error, lang)
+          : ""
+      if (singleErr) {
+        toast.warning(tr("toast_proxy_auto_disabled", { err: singleErr }))
+      } else {
+        toast.warning(tr("toast_proxy_add_quarantine", { ok, total: tested, bad: autoBad }))
+      }
+      return
+    }
+    if (r.errors?.length) {
+      toast.warning(`${r.added_count || ok || 0} OK, ${translateServerMessage(r.errors[0], lang)}`)
+      return
+    }
+    if (tested > 0) {
+      toast.success(tr("toast_proxy_add_ok", { ok, total: tested }))
+    } else {
+      toast.success(tr("toast_updated"))
+    }
+  }
 
   const handleAddWg = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -71,8 +106,7 @@ export function AddProxyDialog({
       setWgText("")
       setWgName("")
       if (fileRef.current) fileRef.current.value = ""
-      if (r.errors?.length) toast.warning(`${r.added_count || 0} OK, ${r.errors[0]}`)
-      else toast.success(tr("toast_updated"))
+      reportImportResult(r)
       onOpenChange(false)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
@@ -96,8 +130,7 @@ export function AddProxyDialog({
       onApplied(r)
       setUrlText("")
       setUrlName("")
-      if (r.errors?.length) toast.warning(r.errors[0])
-      else toast.success(tr("toast_updated"))
+      reportImportResult(r)
       onOpenChange(false)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
@@ -108,7 +141,7 @@ export function AddProxyDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>
             <span>{tr("dlg_add_proxy_title")}</span>
@@ -129,7 +162,7 @@ export function AddProxyDialog({
           </TabsList>
 
           <TabsContent value="wg">
-            <form onSubmit={(e) => void handleAddWg(e)} className="grid gap-3 pt-1">
+            <form onSubmit={(e) => void handleAddWg(e)} className="grid gap-4 pt-2">
               <div className="flex items-center gap-2">
                 <input
                   ref={fileRef}
@@ -161,11 +194,11 @@ export function AddProxyDialog({
                 <Label htmlFor="wg-conf-text">{tr("label_wg_text")}</Label>
                 <Textarea
                   id="wg-conf-text"
-                  rows={5}
+                  rows={8}
                   value={wgText}
                   onChange={(e) => setWgText(e.target.value)}
                   placeholder={"[Interface]\nPrivateKey = ...\nAddress = 10.2.0.2/32\n\n[Peer]\nPublicKey = ...\nEndpoint = 1.2.3.4:51820"}
-                  className="font-mono text-xs"
+                  className="font-mono text-[13px] leading-relaxed"
                 />
               </div>
 
@@ -184,14 +217,14 @@ export function AddProxyDialog({
                   {tr("btn_cancel")}
                 </Button>
                 <Button type="submit" size="sm" disabled={busy || (!wgFiles.length && !wgText.trim())}>
-                  {tr("btn_start_wg")}
+                  {busy ? tr("btn_checking_ip") : tr("btn_start_wg")}
                 </Button>
               </DialogFooter>
             </form>
           </TabsContent>
 
           <TabsContent value="url">
-            <form onSubmit={(e) => void handleAddUrls(e)} className="grid gap-3 pt-1">
+            <form onSubmit={(e) => void handleAddUrls(e)} className="grid gap-4 pt-2">
               <div className="grid gap-1.5">
                 <div className="flex items-center gap-1.5">
                   <Label htmlFor="proxy-urls">{tr("label_proxy_urls")}</Label>
@@ -199,11 +232,11 @@ export function AddProxyDialog({
                 </div>
                 <Textarea
                   id="proxy-urls"
-                  rows={4}
+                  rows={6}
                   value={urlText}
                   onChange={(e) => setUrlText(e.target.value)}
                   placeholder={"http://127.0.0.1:7890\nus-home | socks5://user:pass@1.2.3.4:1080"}
-                  className="font-mono text-xs"
+                  className="font-mono text-[13px] leading-relaxed"
                 />
               </div>
 
@@ -222,7 +255,7 @@ export function AddProxyDialog({
                   {tr("btn_cancel")}
                 </Button>
                 <Button type="submit" size="sm" disabled={busy || !urlText.trim()}>
-                  {tr("btn_import_proxy")}
+                  {busy ? tr("btn_checking_ip") : tr("btn_import_proxy")}
                 </Button>
               </DialogFooter>
             </form>

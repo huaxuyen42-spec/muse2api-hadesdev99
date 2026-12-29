@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
@@ -63,7 +64,9 @@ export function ConfirmDialog({
             size="sm"
             disabled={busy}
             onClick={() => void handleConfirm()}
+            data-testid="confirm-dialog-submit"
           >
+            {busy && <Loader2 className="size-3.5 animate-spin" />}
             {state?.confirmLabel}
           </Button>
         </DialogFooter>
@@ -78,6 +81,7 @@ export interface TextPromptState {
   initialValue?: string
   placeholder?: string
   multiline?: boolean
+  allowEmpty?: boolean
   submitLabel: string
   cancelLabel: string
   onSubmit: (value: string) => Promise<void> | void
@@ -99,7 +103,7 @@ export function TextPromptDialog({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!state || !value.trim()) return
+    if (!state || (!state.allowEmpty && !value.trim())) return
     setBusy(true)
     try {
       await state.onSubmit(value.trim())
@@ -113,7 +117,7 @@ export function TextPromptDialog({
 
   return (
     <Dialog open={Boolean(state)} onOpenChange={(open) => { if (!open && !busy) onClose() }}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className={state?.multiline ? "sm:max-w-lg" : "sm:max-w-md"}>
         <form onSubmit={(e) => void handleSubmit(e)} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>{state?.title}</DialogTitle>
@@ -126,8 +130,8 @@ export function TextPromptDialog({
                 value={value}
                 onChange={(e) => setValue(e.target.value)}
                 placeholder={state.placeholder}
-                rows={4}
-                className="font-mono text-xs"
+                rows={5}
+                className="font-mono text-[13px] leading-relaxed"
                 autoFocus
               />
             ) : (
@@ -144,7 +148,8 @@ export function TextPromptDialog({
             <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onClose}>
               {state?.cancelLabel}
             </Button>
-            <Button type="submit" size="sm" disabled={busy || !value.trim()}>
+            <Button type="submit" size="sm" disabled={busy || (!state?.allowEmpty && !value.trim())}>
+              {busy && <Loader2 className="size-3.5 animate-spin" />}
               {state?.submitLabel}
             </Button>
           </DialogFooter>

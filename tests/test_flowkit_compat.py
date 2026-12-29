@@ -1,20 +1,20 @@
-"""Comprehensive offline regression & contract suite for HadesDev99 `flowkit_compat.py` (Phase 2A).
+"""Comprehensive offline regression & contract suite for HadesDev99 `flowkit_compat.py`.
 
 Verifies:
 1. Pinned `account_id` & `one_send` (zero internal account hop, zero video hedge, zero post-send fallback).
 2. `Idempotency-Key` deduplication, HTTP 409 mismatch, 5000-task retention floor, and `POST /admin/tasks/lookup`.
 3. `MUSE_VIDEO_SMART_RECOVERY V2` multilingual (`VI / EN / ZH`) error & rate-limit normalization:
    - `HOURLY_VIDEO_LIMIT` (1h), `LIMIT_REACHED` (24h), `WEEKLY_VIDEO_LIMIT` (168h, no 6h probe, idempotent).
-   - `REFUSAL_REGION` including Phase 1C Live Test 1 unanchored Chinese phrase ("因当前国家或地区不支持视频生成而失败").
+   - `REFUSAL_REGION` including unanchored Chinese phrase ("因当前国家或地区不支持视频生成而失败").
    - Startup upgrade of legacy 6h weekly cooldowns to 168h, `/admin/accounts` `video_limit_*` + `busy`, and
      `POST /admin/accounts/{aid}/video-limit/clear` + `/clear-cooldown`.
 4. Anti-fake local VM sandbox FFmpeg video guard (prompt guard without Scheduled Task injection + MP4 binary atom check).
 5. Python `NoiseClient` standalone E2E over encrypted `Noise_XX_25519_AESGCM_SHA256` WebSocket:
-   - Pre-send failure (`sent=False` -> `NOT_SENT`), multi-bubble `Clip 46C v6` (`WEEKLY_VIDEO_LIMIT` 168h),
+   - Pre-send failure (`sent=False` -> `NOT_SENT`), multi-bubble weekly limit (`WEEKLY_VIDEO_LIMIT` 168h),
    - Post-send ACK timeout (`sent=True` -> `UNKNOWN_AFTER_SEND` with strictly 1 send and 0 Chromium fallback),
    - Native AI MP4 (`Lavc62.11` + `mp4a/soun`) completion vs local sandbox `Lavc63.24` silent MP4 rejection (`MUSE_OUTPUT_INVALID`).
-6. Real compiled Rust Tokio Worker (`muse-noise-worker.exe`) E2E (`one_send=True`, pre-send `PROXY` `sent=False`).
-7. Direct wire integration test with FlowKit DEV's `MuseGatewayClient` (`agent/services/muse_client.py`) read-only import.
+6. Real compiled Rust Tokio Worker (`muse-noise-worker`) E2E (`one_send=True`, pre-send `PROXY` `sent=False`).
+7. Direct wire integration test with a FlowKit-compatible async client (or `FLOWKIT_CLIENT_ROOT` if provided).
 """
 from __future__ import annotations
 
@@ -39,68 +39,96 @@ import requests
 import uvicorn
 
 COMPAT_ROOT = Path(__file__).resolve().parents[1]
-FLOWKIT_ROOT_ENV = os.environ.get("FLOWKIT_ROOT", "").strip()
+FLOWKIT_CLIENT_ROOT = Path(os.environ["FLOWKIT_CLIENT_ROOT"]) if os.environ.get("FLOWKIT_CLIENT_ROOT") else None
+sys.path.insert(0, str(COMPAT_ROOT / "src"))
 sys.path.insert(0, str(COMPAT_ROOT))
+
+
+def _resolve_rust_worker_bin() -> Path:
+    env_bin = os.environ.get("MUSE2API_RUST_WORKER_BIN", "").strip()
+    if env_bin:
+        return Path(env_bin)
+    exe = "muse-noise-worker.exe" if os.name == "nt" else "muse-noise-worker"
+    return COMPAT_ROOT / "rust-worker" / "target" / "release" / exe
+
+
+class _StandaloneFlowKitClient:
+    """Minimal standalone async HTTP client matching FlowKit's MuseGatewayClient wire contract."""
+
+    def __init__(self, base_url: str, api_key: str, timeout: float = 20.0):
+        self.base_url = base_url.rstrip("/")
+        self.headers = {"Authorization": f"Bearer {api_key}"}
+        self.timeout = timeout
+
+    async def _req(self, method: str, path: str, **kw):
+        import httpx
+
+        headers = {**self.headers, **(kw.pop("headers", None) or {})}
+        async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as cli:
+            r = await cli.request(method, f"{self.base_url}{path}", headers=headers, **kw)
+            r.raise_for_status()
+            return r
+
+    async def accounts(self, *, allow_cached: bool = True):
+        r = await self._req("GET", "/admin/accounts")
+        body = r.json()
+        return body.get("accounts", body) if isinstance(body, dict) else body
+
+    async def create_video(
+        self,
+        *,
+        prompt: str,
+        images: list[tuple[bytes, str]],
+        duration_sec: int,
+        aspect_ratio: str,
+        account_id: str,
+        idempotency_key: str,
+    ):
+        data_uris = [f"data:{mt};base64,{base64.b64encode(raw).decode('ascii')}" for raw, mt in images]
+        payload = {
+            "prompt": prompt,
+            "images": data_uris,
+            "duration": duration_sec,
+            "aspect_ratio": aspect_ratio,
+            "account_id": account_id,
+            "one_send": True,
+        }
+        r = await self._req("POST", "/v1/videos", json=payload, headers={"Idempotency-Key": idempotency_key})
+        return r.json()
+
+    async def task(self, task_id: str):
+        r = await self._req("GET", f"/v1/videos/{task_id}")
+        return r.json()
+
+    async def lookup_video_tasks(self, items: list[dict]):
+        key_map = {}
+        for it in items:
+            ik = it["idempotency_key"]
+            kh = hashlib.sha256(ik.encode("utf-8")).hexdigest()
+            key_map[kh] = ik
+        r = await self._req("POST", "/admin/tasks/lookup", json={"video_request_keys": list(key_map.keys())})
+        found = r.json().get("found", {})
+        return {key_map[kh]: val for kh, val in found.items() if kh in key_map}
+
+    async def media(self, filename: str):
+        r = await self._req("GET", f"/v1/media/{filename}")
+        return r.content, r.headers.get("content-type", "application/octet-stream")
+
+    async def clear_video_limit(self, account_id: str):
+        r = await self._req("POST", f"/admin/accounts/{account_id}/video-limit/clear")
+        return r.json()
 
 os.environ.setdefault("MUSE2API_HOME", tempfile.mkdtemp(prefix="m2a-compat-suite-"))
 os.environ.setdefault("MUSE2API_PROFILE_ROOT", os.path.join(os.environ["MUSE2API_HOME"], "profiles"))
-os.environ.setdefault("MUSE2API_KEY", "m2a_your_secret_key")
+os.environ.setdefault("MUSE2API_KEY", "m2a_compat_test_key_1234567890")
 os.environ.setdefault("MUSE2API_RUST_WORKER", "0")
 os.environ.setdefault("MUSE2API_TRANSPORT", "noise")
 
-import app as app_mod
-import engine as eng_mod
-import flowkit_compat as compat
-import noise_client as nc
-import rust_bridge
-
-
-class _StandaloneFlowKitWireClient:
-    """Minimal FlowKit `/v1/videos` wire client so contract E2E runs 100% standalone without FlowKit repo."""
-
-    def __init__(self, base_url: str, api_key: str, timeout: float = 20.0):
-        self._base_url = base_url.rstrip("/")
-        self._key = api_key
-        self._timeout = timeout
-
-    async def _req(self, method: str, path: str, **kwargs):
-        import httpx
-        headers = dict(kwargs.pop("headers", None) or {})
-        headers["Authorization"] = f"Bearer {self._key}"
-        async with httpx.AsyncClient(base_url=self._base_url, timeout=self._timeout, trust_env=False) as client:
-            resp = await client.request(method, path, headers=headers, **kwargs)
-            resp.raise_for_status()
-            return resp
-
-    async def accounts(self, *, allow_cached: bool = False):
-        return (await self._req("GET", "/admin/accounts")).json()["accounts"]
-
-    async def create_video(self, *, prompt: str, images: list[tuple[bytes, str]], duration_sec: int, aspect_ratio: str, account_id: str, idempotency_key: str):
-        data_urls = [f"data:{mime};base64," + base64.b64encode(raw).decode("ascii") for raw, mime in images]
-        resp = await self._req(
-            "POST",
-            "/v1/videos",
-            headers={"Idempotency-Key": idempotency_key},
-            json={"prompt": prompt, "images": data_urls, "duration": int(duration_sec), "size": aspect_ratio, "account_id": account_id},
-        )
-        data = resp.json()
-        assert data.get("account_id") == account_id
-        return data
-
-    async def task(self, task_id: str):
-        return (await self._req("GET", f"/v1/videos/{task_id}")).json()
-
-    async def lookup_video_tasks(self, queries: list[dict]):
-        by_dg = {hashlib.sha256(str(q["idempotency_key"]).encode("utf-8")).hexdigest(): q for q in queries if q.get("idempotency_key")}
-        found = (await self._req("POST", "/admin/tasks/lookup", json={"video_request_keys": list(by_dg)})).json().get("found") or {}
-        return {str(by_dg[dg]["idempotency_key"]): item for dg, item in found.items() if dg in by_dg and isinstance(item, dict)}
-
-    async def media(self, filename: str):
-        resp = await self._req("GET", f"/v1/media/{filename}")
-        return resp.content, resp.headers.get("content-type", "")
-
-    async def clear_video_limit(self, account_id: str):
-        return (await self._req("POST", f"/admin/accounts/{account_id}/video-limit/clear")).json()
+from muse2api import app as app_mod
+from muse2api import engine as eng_mod
+from muse2api import flowkit_compat as compat
+from muse2api import noise_client as nc
+from muse2api import rust_bridge
 
 
 def _make_png_9x16(w: int = 45, h: int = 80) -> str:
@@ -360,7 +388,7 @@ def test_168h_weekly_cooldown_no_6h_probe_and_legacy_upgrade(tmp_path):
         st.close()
 
 
-def test_browser_clip_46c_v6_multi_bubble_and_aux_brief_fast_fails():
+def test_browser_multi_bubble_and_aux_brief_fast_fails():
     eng = app_mod.MuseEngine(SimpleNamespace(profile_dir=os.environ["MUSE2API_HOME"], login_wait=1))
     now_box = [50_000.0]
     bubbles = [
@@ -616,13 +644,14 @@ def test_e2e_python_noise_rust_worker_and_flowkit_muse_client_contract():
         time.sleep(0.1)
 
     try:
-        # Use FlowKit's MuseGatewayClient when FLOWKIT_ROOT is provided; otherwise use standalone wire client
-        if FLOWKIT_ROOT_ENV and Path(FLOWKIT_ROOT_ENV).is_dir():
-            sys.path.insert(0, FLOWKIT_ROOT_ENV)
+        # Use FlowKit's MuseGatewayClient when FLOWKIT_CLIENT_ROOT is provided;
+        # otherwise use the standalone wire-compatible async client so the E2E suite runs anywhere.
+        if FLOWKIT_CLIENT_ROOT and FLOWKIT_CLIENT_ROOT.is_dir():
+            sys.path.insert(0, str(FLOWKIT_CLIENT_ROOT))
             from agent.services.muse_client import MuseGatewayClient
             fk_client = MuseGatewayClient(base_url=base_url, api_key=api_key, timeout=20.0)
         else:
-            fk_client = _StandaloneFlowKitWireClient(base_url=base_url, api_key=api_key, timeout=20.0)
+            fk_client = _StandaloneFlowKitClient(base_url=base_url, api_key=api_key, timeout=20.0)
         png_bytes = base64.b64decode(_make_png_9x16().split(",", 1)[1])
 
         async def run_flowkit_client_scenarios():
@@ -787,15 +816,14 @@ def test_e2e_python_noise_rust_worker_and_flowkit_muse_client_contract():
 
         asyncio.run(run_flowkit_client_scenarios())
 
-        # 7) Real compiled Rust Tokio Worker (`muse-noise-worker`) full Noise_XX E2E suite (runs whenever binary is built)
-        rust_bin_name = "muse-noise-worker.exe" if os.name == "nt" else "muse-noise-worker"
-        rust_bin_candidate = COMPAT_ROOT / "rust-worker" / "target" / "release" / rust_bin_name
-        if not rust_bin_candidate.is_file():
+        # 7) Real compiled Rust Tokio Worker (`muse-noise-worker`) full Noise_XX E2E suite
+        rust_bin = _resolve_rust_worker_bin()
+        if not rust_bin.is_file():
             return
         os.environ["MUSE2API_RUST_WORKER"] = "1"
         os.environ["MUSE2API_NOISE_WS_URL"] = f"ws://127.0.0.1:{ws_port}/v1/noise"
         app_mod.CFG.rust_worker_port = 18639
-        app_mod.CFG.rust_worker_bin = str(rust_bin_candidate)
+        app_mod.CFG.rust_worker_bin = str(rust_bin)
         assert rust_bridge.start(app_mod.CFG) is True
         try:
             rh = rust_bridge.health(app_mod.CFG, timeout=1.0)
@@ -977,7 +1005,7 @@ def test_e2e_python_noise_rust_worker_and_flowkit_muse_client_contract():
 
 
 def test_unpinned_auto_rotation_applies_exact_1h_24h_168h_per_account_even_when_failover_succeeds():
-    """Regression for SS làm phim bug (flowkit_compat.py:944 + store.py:859):
+    """Regression for unpinned auto-rotation cooldown handling (`flowkit_compat.py` + `store.py`):
     When calling POST /v1/videos WITHOUT `account_id` and WITHOUT `one_send`, if early
     accounts hit 168h weekly / 1h hourly / 24h daily limits and the Gateway auto-rotates
     to a healthy account that succeeds:

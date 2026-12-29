@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { ChevronDown, ChevronRight, Copy, ExternalLink, Loader2 } from "lucide-react"
+import { AlertTriangle, ChevronDown, ChevronRight, Copy, ExternalLink, Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import { InfoHint } from "@/components/InfoHint"
 import { Button } from "@/components/ui/button"
@@ -15,9 +15,10 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { ApiFn } from "@/lib/api"
+import { isDesktopApp, openDesktopUrl } from "@/lib/desktop"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
 import type { Account, Lang, ProxyPoolEntry } from "@/lib/types"
-import { copyToClipboard } from "@/lib/utils"
+import { copyToClipboard, isProxyEligible } from "@/lib/utils"
 
 interface GuidedLoginDialogProps {
   open: boolean
@@ -69,35 +70,38 @@ export function GuidedLoginDialog({
 
   const accountsRef = useRef(accounts)
   const openRef = useRef(open)
+  const sessionIdRef = useRef(sessionId)
+  const lastPreselectRef = useRef<string | undefined>(undefined)
   accountsRef.current = accounts
   openRef.current = open
+  sessionIdRef.current = sessionId
 
   useEffect(() => {
     if (!open) {
       stopPoll()
-      setSessionId(null)
-      setLoginUrl("")
-      setStatusLine("")
-      setStarting(false)
       return
     }
+    const activeSid = sessionIdRef.current
+    if (activeSid) {
+      void pollStatus(activeSid)
+      stopPoll()
+      pollRef.current = window.setInterval(() => void pollStatus(activeSid), 2000)
+      return () => stopPoll()
+    }
     const target = preselectAccountId || "__new__"
-    setAccountId(target)
-    setLabel("")
-    setPoolId("__manual__")
-    setProxyServer("")
-    setProxyUser("")
-    setProxyPass("")
-    setShowAuth(false)
-    setSaveProxy(true)
-    const acc = accountsRef.current.find((a) => a.id === target)
-    setProxyMode(acc?.proxy?.server ? "account" : "default")
+    if (lastPreselectRef.current !== preselectAccountId) {
+      lastPreselectRef.current = preselectAccountId
+      setAccountId(target)
+      const acc = accountsRef.current.find((a) => a.id === target)
+      setProxyMode(acc?.proxy?.server ? "account" : "default")
+    }
+    return undefined
   }, [open, preselectAccountId])
 
   useEffect(() => () => stopPoll(), [])
 
   const selectedAccount = accountId === "__new__" ? null : accounts.find((a) => a.id === accountId) || null
-  const enabledProxies = proxies.filter((p) => p.enabled !== false)
+  const enabledProxies = proxies.filter(isProxyEligible)
 
   const handleAccountChange = (val: string) => {
     setAccountId(val)
@@ -117,7 +121,7 @@ export function GuidedLoginDialog({
 
   const pollStatus = async (sid: string) => {
     try {
-      const s = await api<{ status?: string; message?: string; error?: string }>(
+      const s = await api<{ status?: string; message?: string; error?: string; account_id?: string }>(
         `/admin/guided-login/status/${encodeURIComponent(sid)}`
       )
       if (!openRef.current) return
@@ -125,6 +129,9 @@ export function GuidedLoginDialog({
       if (s.status === "succeeded") {
         stopPoll()
         setSessionId(null)
+        setLoginUrl("")
+        setStatusLine("")
+        setLabel("")
         toast.success(tr("toast_guided_ok"))
         await onCompleted()
       } else if (s.status === "failed" || s.status === "cancelled") {
@@ -132,6 +139,9 @@ export function GuidedLoginDialog({
         setSessionId(null)
         if (s.status === "failed") {
           toast.error(translateServerMessage(s.error || s.message || "Error", lang))
+          if (s.account_id) {
+            await onCompleted()
+          }
         }
       }
     } catch {
@@ -181,7 +191,13 @@ export function GuidedLoginDialog({
       setLoginUrl(fullUrl)
       setStatusLine(translateServerMessage(r.message || "", lang))
       toast.success(tr("toast_guided_started"))
-      window.open(fullUrl, "_blank", "noopener")
+      if (isDesktopApp()) {
+        void openDesktopUrl(fullUrl).then((ok) => {
+          if (!ok) window.open(fullUrl, "_blank", "noopener")
+        })
+      } else {
+        window.open(fullUrl, "_blank", "noopener")
+      }
       stopPoll()
       pollRef.current = window.setInterval(() => void pollStatus(r.session_id), 2000)
     } catch (err) {
@@ -200,12 +216,13 @@ export function GuidedLoginDialog({
     }
     stopPoll()
     setSessionId(null)
+    setLoginUrl("")
     setStatusLine(tr("toast_guided_cancelled"))
   }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg" data-testid="guided-login-dialog">
+      <DialogContent className="sm:max-w-2xl" data-testid="guided-login-dialog">
         <form onSubmit={(e) => void handleStart(e)} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>
@@ -214,18 +231,18 @@ export function GuidedLoginDialog({
             </DialogTitle>
           </DialogHeader>
 
-          <div className="grid gap-3">
+          <div className="grid gap-3.5">
             <div className="grid gap-1.5">
               <Label>{tr("label_target_account")}</Label>
               <Select value={accountId} onValueChange={handleAccountChange} disabled={Boolean(sessionId)}>
-                <SelectTrigger className="w-full">
+                <SelectTrigger className="w-full min-w-0">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__new__">{tr("opt_new_account")}</SelectItem>
                   {accounts.map((a) => (
                     <SelectItem key={a.id} value={a.id}>
-                      {`${a.label} (${a.id})`}
+                      {a.label}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -252,7 +269,7 @@ export function GuidedLoginDialog({
                 onValueChange={(v) => setProxyMode(v as "default" | "account" | "proxy")}
                 disabled={Boolean(sessionId)}
               >
-                <SelectTrigger className="w-full">
+                <SelectTrigger className="w-full min-w-0">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -263,6 +280,15 @@ export function GuidedLoginDialog({
                   <SelectItem value="proxy">{tr("opt_proxy_custom")}</SelectItem>
                 </SelectContent>
               </Select>
+              {proxyMode === "default" && proxies.length > 0 && (
+                <div
+                  data-testid="guided-default-proxy-warn"
+                  className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                >
+                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                  <span>{tr("guided_default_proxy_warn")}</span>
+                </div>
+              )}
             </div>
 
             {proxyMode === "account" && selectedAccount?.proxy?.server && (
@@ -274,12 +300,12 @@ export function GuidedLoginDialog({
             )}
 
             {proxyMode === "proxy" && (
-              <div className="grid gap-2.5 rounded-lg border bg-muted/25 p-3">
+              <div className="grid gap-3 rounded-lg border bg-muted/25 p-3.5">
                 {enabledProxies.length > 0 && (
                   <div className="grid gap-1.5">
                     <Label>{tr("label_pool_pick")}</Label>
                     <Select value={poolId} onValueChange={handlePickPool} disabled={Boolean(sessionId)}>
-                      <SelectTrigger className="w-full">
+                      <SelectTrigger className="w-full min-w-0 bg-background">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -307,7 +333,7 @@ export function GuidedLoginDialog({
                       setPoolId("__manual__")
                     }}
                     placeholder="socks5://user:pass@host:1080"
-                    className="font-mono text-xs"
+                    className="font-mono text-[13px] bg-background"
                     disabled={Boolean(sessionId)}
                   />
                 </div>
@@ -357,10 +383,10 @@ export function GuidedLoginDialog({
             )}
 
             {loginUrl && (
-              <div className="grid gap-2 rounded-lg border bg-muted/40 p-3">
+              <div className="grid gap-2.5 rounded-lg border bg-muted/40 p-3.5">
                 <Label>{tr("label_login_url")}</Label>
-                <div className="flex items-center gap-1.5">
-                  <Input value={loginUrl} readOnly className="font-mono text-xs h-8" />
+                <div className="flex items-center gap-2">
+                  <Input value={loginUrl} readOnly className="min-w-0 flex-1 font-mono text-[13px] h-8.5 bg-background" />
                   <Button
                     type="button"
                     variant="outline"
@@ -380,12 +406,12 @@ export function GuidedLoginDialog({
                     </a>
                   </Button>
                 </div>
-                {statusLine && <div className="text-xs text-muted-foreground">{statusLine}</div>}
+                {statusLine && <div className="text-[13px] text-muted-foreground">{statusLine}</div>}
               </div>
             )}
           </div>
 
-          <DialogFooter>
+          <DialogFooter className="pt-1">
             {sessionId && (
               <Button type="button" variant="destructive" size="sm" onClick={() => void handleCancelSession()}>
                 {tr("btn_cancel_session")}

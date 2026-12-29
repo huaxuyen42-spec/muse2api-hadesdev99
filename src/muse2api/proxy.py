@@ -85,7 +85,7 @@ def proxy_capacity_error(
         return None
     used = count_proxy_accounts(accounts, server, exclude_account_id=exclude_account_id)
     if used + max(0, int(adding)) > limit:
-        return f"代理 {server} 已达上限（{used}/{limit} 个账号），已阻止绑定"
+        return f"Proxy {server} is at capacity ({used}/{limit})"
     return None
 
 
@@ -105,6 +105,19 @@ def request_proxies(proxy: dict | None) -> dict:
         auth = quote(proxy.get("username", ""), safe="") + ":" + quote(proxy.get("password", ""), safe="") + "@"
     url = f"http://{auth}{parsed.netloc}"
     return {"proxies": {"http": url, "https": url}}
+
+
+def cffi_request_proxies(proxy: dict | None) -> dict | None:
+    """Native libcurl proxy dict supporting HTTP and SOCKS5 without spawning local relay threads."""
+    if not proxy:
+        return None
+    parsed = urlsplit(proxy["server"])
+    scheme = parsed.scheme if parsed.scheme in ("http", "socks5", "socks5h") else "http"
+    auth = ""
+    if proxy.get("username") or proxy.get("password"):
+        auth = quote(proxy.get("username", ""), safe="") + ":" + quote(proxy.get("password", ""), safe="") + "@"
+    url = f"{scheme}://{auth}{parsed.netloc}"
+    return {"http": url, "https": url}
 
 
 @contextmanager

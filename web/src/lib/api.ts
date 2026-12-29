@@ -30,31 +30,16 @@ const HTTP_STATUS_HINTS: Record<Lang, Record<number, string>> = {
     503: "Service temporarily unavailable (HTTP 503)",
     504: "Gateway timeout (HTTP 504)",
   },
-  zh: {
-    400: "请求参数有误 (HTTP 400)",
-    403: "服务器拒绝了该请求 (HTTP 403)",
-    404: "接口不存在 (HTTP 404)",
-    405: "服务端不支持该请求方式 (HTTP 405)",
-    409: "账号或任务正在使用中 (HTTP 409)",
-    413: "提交内容过大 (HTTP 413)",
-    429: "请求过于频繁 (HTTP 429)",
-    500: "服务端内部错误 (HTTP 500)",
-    502: "服务返回网关错误 (HTTP 502)",
-    503: "服务暂时不可用 (HTTP 503)",
-    504: "网关超时 (HTTP 504)",
-  },
 }
 
 const AUTH_401_MSG: Record<Lang, string> = {
   vi: "API Key chưa nhập hoặc không đúng",
   en: "API Key is missing or invalid",
-  zh: "API Key 未填写或填写错误",
 }
 
 const UNKNOWN_NON_JSON: Record<Lang, (status: number) => string> = {
   vi: (s) => `Phản hồi không hợp lệ (HTTP ${s})`,
   en: (s) => `Unparseable response (HTTP ${s})`,
-  zh: (s) => `服务返回了无法解析的响应 (HTTP ${s})`,
 }
 
 export interface ApiClientDeps {
@@ -123,7 +108,11 @@ export function createApiClient(deps: ApiClientDeps) {
         typeof (data as Record<string, unknown>).detail === "string"
           ? String((data as Record<string, unknown>).detail)
           : ""
-      throw new Error(authDetail ? translateServerMessage(authDetail, lang) : AUTH_401_MSG[lang])
+      const err = new Error(authDetail ? translateServerMessage(authDetail, lang) : AUTH_401_MSG[lang]) as Error & {
+        status?: number
+      }
+      err.status = res.status
+      throw err
     }
 
     if (!res.ok) {
@@ -154,7 +143,11 @@ export function createApiClient(deps: ApiClientDeps) {
         msg = HTTP_STATUS_HINTS[lang][res.status] || UNKNOWN_NON_JSON[lang](res.status)
       }
 
-      throw new Error(translateServerMessage(msg || `HTTP ${res.status}`, lang))
+      const err = new Error(translateServerMessage(msg || `HTTP ${res.status}`, lang)) as Error & {
+        status?: number
+      }
+      err.status = res.status
+      throw err
     }
 
     return data as T

@@ -9,7 +9,7 @@ services:
       # Mặc định chỉ nghe trên 127.0.0.1 để bảo mật trên VPS (đứng sau Nginx/Caddy).
       # Đổi thành "18610:18610" nếu muốn truy cập trực tiếp từ mạng ngoài / LAN.
       - "127.0.0.1:18610:18610"
-      # Cổng local cho WireGuard proxy pool tích hợp (wireproxy)
+      # Cổng local cho WireGuard proxy pool tích hợp (wiremux)
       - "127.0.0.1:18801-18820:18801-18820"
     environment:
       # Khóa xác thực trang quản trị & API (đọc từ .env hoặc môi trường host, để trống sẽ tự sinh)
@@ -22,6 +22,7 @@ services:
       - MUSE2API_CHAT_TIMEOUT=${MUSE2API_CHAT_TIMEOUT:-300}
       - MUSE2API_CONCURRENCY=${MUSE2API_CONCURRENCY:-1000}
       - MUSE2API_TRANSPORT=${MUSE2API_TRANSPORT:-auto}
+      - MUSE2API_TOOL_PROTOCOL=${MUSE2API_TOOL_PROTOCOL:-1}
       - MUSE2API_VIDEO_HEDGE=${MUSE2API_VIDEO_HEDGE:-0}
       - MUSE2API_MAX_TASKS=${MUSE2API_MAX_TASKS:-2000}
       - MUSE2API_MEDIA_RETENTION_DAYS=${MUSE2API_MEDIA_RETENTION_DAYS:-3}

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 HOME = tempfile.TemporaryDirectory(prefix="m2a-opt-a-test-", ignore_cleanup_errors=True)
@@ -21,10 +22,10 @@ os.environ.update(
     MUSE2API_AUTO_UPDATE="0",
 )
 
-import engine as eng_mod  # noqa: E402
-from engine import MuseAuthError, MuseEngine, MuseGenerationError, MuseServiceBusyError  # noqa: E402
-import flowkit_compat as fc  # noqa: E402
-import noise_client as nc  # noqa: E402
+from muse2api import engine as eng_mod  # noqa: E402
+from muse2api.engine import MuseAuthError, MuseEngine, MuseGenerationError, MuseServiceBusyError  # noqa: E402
+from muse2api import flowkit_compat as fc  # noqa: E402
+from muse2api import noise_client as nc  # noqa: E402
 import websocket  # noqa: E402
 
 
@@ -56,8 +57,8 @@ class TestNoiseStartupWaitAndZhRegex(unittest.TestCase):
 
         with patch.object(client, "_fetch_credentials", return_value={"vm_id": "vm_1", "token": "t"}), \
              patch.object(client, "_open_ws", side_effect=fake_open_ws), \
-             patch("noise_client._checkout_warm_conn", return_value=None), \
-             patch("noise_client.time.sleep", side_effect=slept.append):
+             patch("muse2api.noise_client._checkout_warm_conn", return_value=None), \
+             patch("muse2api.noise_client.time.sleep", side_effect=slept.append):
             vm = client.connect(reuse_pool=False)
 
         self.assertEqual(vm, "vm_1")
@@ -98,7 +99,7 @@ class TestNoiseStartupWaitAndZhRegex(unittest.TestCase):
         client._reused_conn = False
         with patch.object(client, "_send_req", side_effect=fake_send_req), \
              patch.object(client, "_recv_frame", side_effect=lambda timeout=1.0: frame_queue.pop(0)), \
-             patch("noise_client.time.sleep", side_effect=slept.append):
+             patch("muse2api.noise_client.time.sleep", side_effect=slept.append):
             ack_sid = client._post_chat_stream(
                 [{"type": "text", "text": "hello"}],
                 "sid-fixed-001",
@@ -117,8 +118,8 @@ class TestNoiseStartupWaitAndZhRegex(unittest.TestCase):
         slept: list[float] = []
         with patch.object(client, "_fetch_credentials", return_value={"vm_id": "vm_dead", "token": "t"}), \
              patch.object(client, "_open_ws", side_effect=nc.NoiseFallbackError("ws handshake failed: 502 Bad Gateway")), \
-             patch("noise_client.invalidate_token_cache"), \
-             patch("noise_client.time.sleep", side_effect=slept.append):
+             patch("muse2api.noise_client.invalidate_token_cache"), \
+             patch("muse2api.noise_client.time.sleep", side_effect=slept.append):
             with self.assertRaises(nc.NoiseFallbackError):
                 client.connect(reuse_pool=False)
         self.assertAlmostEqual(sum(slept), 10.0, places=2)
@@ -147,7 +148,7 @@ class TestNoiseStartupWaitAndZhRegex(unittest.TestCase):
         self.assertEqual(on_send_calls[0], 1)
         self.assertTrue(getattr(ctx.exception, "flowkit_sent", False))
 
-    def test_post_send_ws_reconnect_502_maps_to_unknown_after_send_and_zh_regexes_match_trang_24_12(self):
+    def test_post_send_ws_reconnect_502_maps_to_unknown_after_send_and_zh_regexes_match_scheduled_variants(self):
         err_fn = fc.make_video_error_code_fn(_FakeAppMod)
         reconn_exc = MuseGenerationError("Noise 重连失败: ws handshake failed: HTTP error: 502 Bad Gateway")
         self.assertEqual(err_fn(reconn_exc, sent=True), "UNKNOWN_AFTER_SEND")
@@ -157,7 +158,7 @@ class TestNoiseStartupWaitAndZhRegex(unittest.TestCase):
         clean_503 = MuseServiceBusyError("Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体")
         self.assertEqual(err_fn(clean_503, sent=True), "SERVICE_BUSY")
 
-        # All 4 Chinese Scheduled Task variants observed in Trang 24-12 MUST match
+        # All 4 Chinese Scheduled Task phrasing variants MUST match
         for txt in (
             "我已安排约 17:25 UTC 用同一组 2 张参考图和原 brief 自动重试。",
             "我已安排约 9 分钟后自动用同一 brief 重试一次。",
@@ -166,7 +167,7 @@ class TestNoiseStartupWaitAndZhRegex(unittest.TestCase):
         ):
             self.assertTrue(fc.scheduled_task_detected(txt), txt)
 
-        # Past in-turn retry that already failed (`17B v1`) and explicit Chinese negations MUST NOT match
+        # Past in-turn retry that already failed and explicit Chinese negations MUST NOT match
         self.assertFalse(
             fc.scheduled_task_detected(
                 "刚才生成通道繁忙、没出片，我已经用同一组图片和原 brief 自动重试了；第二次重试还是生成通道繁忙，暂时没出片。"
@@ -174,7 +175,7 @@ class TestNoiseStartupWaitAndZhRegex(unittest.TestCase):
         )
         self.assertFalse(fc.scheduled_task_detected("本次没有安排自动重试，也不会创建定时任务。"))
 
-        # Both Chinese 7-day phrasing variants (`30A v3`, `47C v5`) MUST detect WEEKLY_VIDEO_LIMIT
+        # Both Chinese 7-day phrasing variants MUST detect WEEKLY_VIDEO_LIMIT
         for w_txt in (
             "账号视频/媒体额度已耗尽: Muse 内置视频通道提示近 7 天的生成额度已用完。",
             "账号视频/媒体额度已耗尽: Muse 内置通道提示近 7 天的视频生成额度已用尽。",

@@ -5,8 +5,10 @@ using OpenSSL libcrypto (X25519 + AES-256-GCM), curl_cffi, and websocket-client.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+from collections import OrderedDict
 import ctypes
 import ctypes.util
 import hashlib
@@ -26,7 +28,7 @@ import uuid
 
 import websocket
 
-from proxy import HTTPProxyRelay, request_proxy_context
+from muse2api.proxy import HTTPProxyRelay, cffi_request_proxies, request_proxy_context
 
 log = logging.getLogger("muse2api.noise")
 
@@ -454,10 +456,33 @@ def decode_service_response(raw_service_resp: bytes) -> dict:
 # 4. Token Cache & Direct Noise Client
 # ---------------------------------------------------------------------------
 _TOKEN_CACHE_LOCK = threading.Lock()
-_TOKEN_CACHE: dict[tuple[str, str], dict] = {}
+_TOKEN_CACHE: "OrderedDict[tuple[str, str], dict]" = OrderedDict()
+_TOKEN_CACHE_BY_ACCOUNT: dict[str, set[tuple[str, str]]] = {}
+_TOKEN_CACHE_MAX = 50000
 _TOKEN_TTL_SEC = 900.0  # Refresh /api/hatch/token every 15 minutes
 _INLINE_IMAGE_MAX_BYTES = 8 * 1024 * 1024
 _FS_WRITE_CHUNK = 512 * 1024
+
+
+def _token_cache_set_locked(ckey: tuple[str, str], val: dict) -> None:
+    if ckey in _TOKEN_CACHE:
+        _TOKEN_CACHE.move_to_end(ckey)
+    _TOKEN_CACHE[ckey] = val
+    _TOKEN_CACHE_BY_ACCOUNT.setdefault(ckey[0], set()).add(ckey)
+    while len(_TOKEN_CACHE) > _TOKEN_CACHE_MAX:
+        old_key, _ = _TOKEN_CACHE.popitem(last=False)
+        bucket = _TOKEN_CACHE_BY_ACCOUNT.get(old_key[0])
+        if bucket is not None:
+            bucket.discard(old_key)
+            if not bucket:
+                _TOKEN_CACHE_BY_ACCOUNT.pop(old_key[0], None)
+
+
+def _token_cache_get_locked(ckey: tuple[str, str]) -> dict | None:
+    val = _TOKEN_CACHE.get(ckey)
+    if val is not None:
+        _TOKEN_CACHE.move_to_end(ckey)
+    return val
 
 # Warm Noise WebSocket pool: reuse authenticated Noise_XX connections for idle accounts.
 _CONN_POOL_LOCK = threading.Lock()
@@ -536,7 +561,11 @@ def warm_pool_count() -> int:
 
 _VIDEO_EXTS = (".mp4", ".webm", ".mov")
 _IMAGE_EXTS = (".webp", ".png", ".jpg", ".jpeg", ".gif")
-_BUILTIN_PROMPT_RE = re.compile(r"内置通道|built[-\s]?in\s+(?:video|channel)", re.I)
+_BUILTIN_PROMPT_RE = re.compile(
+    r"内置通道|built[-\s]?in\s+(?:video|channel)|"
+    r"(?:chuyển\s*sang|dùng|sử\s*dụng|bật)\s*kênh\s*(?:tích\s*hợp|nội\s*bộ)[^.!?\n]{0,60}(?:\?|không|chọn|xác\s*nhận|musegate)",
+    re.I,
+)
 
 
 class NoiseFallbackError(Exception):
@@ -547,12 +576,19 @@ def invalidate_token_cache(account_id: str | None = None):
     with _TOKEN_CACHE_LOCK:
         if not account_id:
             _TOKEN_CACHE.clear()
+            _TOKEN_CACHE_BY_ACCOUNT.clear()
         else:
-            for k in [k for k in _TOKEN_CACHE if k[0] == account_id]:
-                _TOKEN_CACHE.pop(k, None)
+            keys = _TOKEN_CACHE_BY_ACCOUNT.pop(account_id, None)
+            if keys:
+                for k in keys:
+                    _TOKEN_CACHE.pop(k, None)
+            elif _TOKEN_CACHE:
+                # Handle direct test mutations of _TOKEN_CACHE that bypassed _token_cache_set_locked.
+                for k in [k for k in _TOKEN_CACHE if k[0] == account_id]:
+                    _TOKEN_CACHE.pop(k, None)
     close_warm_connections(account_id)
     try:
-        import rust_bridge
+        from muse2api import rust_bridge
         rust_bridge.evict_account(account_id)
     except Exception:
         pass
@@ -565,17 +601,18 @@ def seed_session_vm(account_id: str | None, proxy: dict | None, vm_id: str | Non
         return
     psrv = (proxy or {}).get("server") or ""
     ep = endpoint_url or f"wss://{vm_id}.metaaivm.com/"
+    ckey = (account_id, psrv)
     with _TOKEN_CACHE_LOCK:
-        cur = _TOKEN_CACHE.get((account_id, psrv))
+        cur = _token_cache_get_locked(ckey)
         if cur and cur.get("vm_id") == vm_id and cur.get("token"):
             return
-        _TOKEN_CACHE[(account_id, psrv)] = {
+        _token_cache_set_locked(ckey, {
             "vm_id": vm_id,
             "endpoint_url": ep,
             "token": "",
             "notary_token": "",
             "ts": time.monotonic(),
-        }
+        })
 
 
 def _normalize_workspace_path(raw: str) -> str:
@@ -682,6 +719,99 @@ def _extract_presentation_candidates(events: list[dict], expect: str) -> list[di
     return candidates
 
 
+def _extract_error_signals(events: list[dict]) -> str:
+    """Collect non-user, non-commentary tool/error/assistant strings from history events."""
+    parts: list[str] = []
+    remaining = 4000
+
+    def _is_comm(obj: dict) -> bool:
+        meta = obj.get("metadata")
+        return isinstance(meta, dict) and (
+            meta.get("message_kind") == "commentary" or meta.get("recipient") == "commentary"
+        )
+
+    def _walk(val):
+        nonlocal remaining
+        if remaining <= 0:
+            return
+        if isinstance(val, dict):
+            if val.get("role") == "user" or _is_comm(val):
+                return
+            for k in ("error", "error_message", "reason", "stderr", "detail", "display_text", "message", "text", "output", "content"):
+                if k in val:
+                    _walk(val[k])
+            tr = val.get("transcript")
+            if isinstance(tr, dict) and "messages" in tr:
+                _walk(tr["messages"])
+        elif isinstance(val, list):
+            for it in val:
+                _walk(it)
+                if remaining <= 0:
+                    break
+        elif isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return
+            chunk = s[:remaining]
+            remaining -= len(chunk)
+            parts.append(chunk)
+
+    for ev in events or ():
+        if not isinstance(ev, dict):
+            continue
+        ename = str(ev.get("event_name") or "")
+        if ename.startswith("message.user"):
+            continue
+        pl = ev.get("payload")
+        if _is_comm(ev) or (isinstance(pl, dict) and _is_comm(pl)):
+            continue
+        _walk(pl)
+        dt = ev.get("display_text")
+        if isinstance(dt, str):
+            _walk(dt)
+        if remaining <= 0:
+            break
+    return "\n".join(parts)
+
+
+def _with_raw(exc: Exception, raw_text: str) -> Exception:
+    if raw_text:
+        exc.flowkit_raw_text = raw_text  # type: ignore[attr-defined]
+    return exc
+
+
+def _raise_classified_failure(engine, assistant_text: str, history_events: list[dict], expect: str):
+    """Raise the most specific domain error from assistant prose or raw history tool signals."""
+    from muse2api.engine import (
+        MuseGenerationError, MuseModelRefusalError, MuseQuotaExhaustedError, MuseServiceBusyError,
+    )
+    signals = _extract_error_signals(history_events) if history_events else ""
+    combined_raw = f"{assistant_text}\n{signals}".strip()
+    if engine._media_quota_exhausted(assistant_text):
+        raise _with_raw(MuseQuotaExhaustedError(engine._summarize_model_error(assistant_text, kind="quota")), combined_raw)
+    if engine._media_region_blocked(assistant_text):
+        raise _with_raw(MuseModelRefusalError(engine._summarize_model_error(assistant_text, kind="refusal")), combined_raw)
+    if engine._media_service_busy(assistant_text):
+        raise _with_raw(MuseServiceBusyError(engine._summarize_model_error(assistant_text, kind="busy")), combined_raw)
+    refusal = engine._media_refusal_text(assistant_text, expect)
+    if refusal:
+        raise _with_raw(MuseModelRefusalError(engine._summarize_model_error(refusal, kind="refusal")), combined_raw)
+    if engine._media_policy_rejected(assistant_text):
+        raise _with_raw(MuseModelRefusalError(engine._summarize_model_error(assistant_text, kind="refusal")), combined_raw)
+
+    if signals:
+        if engine._media_quota_exhausted(signals):
+            raise _with_raw(MuseQuotaExhaustedError(engine._summarize_model_error(signals, kind="quota")), combined_raw)
+        if engine._media_region_blocked(signals):
+            raise _with_raw(MuseModelRefusalError(engine._summarize_model_error(signals, kind="refusal")), combined_raw)
+        if engine._media_service_busy(signals):
+            raise _with_raw(MuseServiceBusyError(engine._summarize_model_error(signals, kind="busy")), combined_raw)
+        if engine._media_policy_rejected(signals):
+            raise _with_raw(MuseModelRefusalError(engine._summarize_model_error(signals, kind="refusal")), combined_raw)
+
+    raise _with_raw(MuseGenerationError(engine._summarize_model_error(assistant_text, kind="text_only")), combined_raw)
+
+
 class NoiseClient:
     """Single-session zero-Chromium Noise_XX client for one muse.ai account."""
 
@@ -705,7 +835,7 @@ class NoiseClient:
         return aid, psrv
 
     def _http_headers(self) -> dict[str, str]:
-        from store import EPHEMERAL_AUTH_COOKIES
+        from muse2api.store import EPHEMERAL_AUTH_COOKIES
         ck_str = "; ".join(f"{k}={v}" for k, v in self.cookies.items() if v and k not in EPHEMERAL_AUTH_COOKIES)
         return {
             "Accept": "*/*",
@@ -719,15 +849,16 @@ class NoiseClient:
         }
 
     def _fetch_credentials(self, force_refresh: bool = False) -> dict:
-        from engine import (
+        from muse2api.engine import (
             MuseAuthError, MuseGenerationError, MuseProxyError, MuseSessionUnavailable,
-            _http_request_errors, _muse_http_request,
+            _format_proxy_error, _http_request_errors, _muse_http_request,
+            classify_auth_block_payload,
         )
         ckey = self._cache_key()
         seeded_vm = None
         if not force_refresh:
             with _TOKEN_CACHE_LOCK:
-                cached = _TOKEN_CACHE.get(ckey)
+                cached = _token_cache_get_locked(ckey)
                 if cached and (time.monotonic() - cached["ts"]) < _TOKEN_TTL_SEC:
                     if cached.get("token"):
                         return cached
@@ -745,17 +876,26 @@ class NoiseClient:
                     r = _muse_http_request(
                         "GET", "https://muse.ai/api/session",
                         headers=self._http_headers(), timeout=15,
-                        allow_redirects=False, proxies=proxies,
+                        allow_redirects=False, proxies=proxies, proxy_retries=1,
                     )
                 except _http_request_errors() as exc:
                     if self.proxy:
-                        raise MuseProxyError(f"账号代理请求 /api/session 失败 ({type(exc).__name__})；未回退直连") from None
-                    raise MuseGenerationError(f"/api/session 网络请求失败 ({type(exc).__name__})") from None
+                        raise MuseProxyError(_format_proxy_error("Proxy request to /api/session failed", exc)) from None
+                    raise MuseGenerationError(f"Network request to /api/session failed ({type(exc).__name__})") from None
 
                 if self.proxy and r.status_code == 407:
-                    raise MuseProxyError("账号代理认证失败 (HTTP 407)")
+                    raise MuseProxyError("Proxy auth failed (HTTP 407)")
                 if r.status_code == 401:
-                    raise MuseAuthError("会话认证失败 (/api/session HTTP 401)")
+                    raise MuseAuthError("Session expired (/api/session HTTP 401)")
+                if r.status_code == 403:
+                    try:
+                        err_j = r.json()
+                    except Exception:
+                        err_j = None
+                    block = classify_auth_block_payload(err_j)
+                    if block:
+                        b_reason, b_msg, b_url = block
+                        raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
                 if r.status_code != 200:
                     raise NoiseFallbackError(f"/api/session HTTP {r.status_code}")
 
@@ -763,19 +903,41 @@ class NoiseClient:
                 try:
                     sj = r.json()
                 except ValueError:
-                    raise NoiseFallbackError("/api/session 返回非 JSON") from None
+                    raise NoiseFallbackError("Invalid non-JSON response on /api/session") from None
                 if not isinstance(sj, dict) or sj.get("status") != "assigned":
                     if rotated:
                         self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
+                    block = classify_auth_block_payload(sj)
+                    if block:
+                        b_reason, b_msg, b_url = block
+                        raise MuseAuthError(
+                            b_msg, reason=b_reason, cookies=self.cookies,
+                            cookies_exp=self.expires, rotated=rotated, checkpoint_url=b_url,
+                        )
+                    issue = sj.get("vm_resolution_issue") if isinstance(sj, dict) else None
+                    retryable = isinstance(issue, dict) and str(issue.get("kind") or "").lower() == "retryable"
                     raise MuseSessionUnavailable(
-                        f"/api/session 未返回 assigned 会话 (status={sj.get('status') if isinstance(sj, dict) else 'bad'})",
+                        f"Workspace not assigned yet (status={sj.get('status') if isinstance(sj, dict) else 'bad'})",
                         self.cookies, self.expires, rotated,
+                        status=str(sj.get("status") or "") if isinstance(sj, dict) else "",
+                        retryable=retryable,
+                    )
+
+                if str(sj.get("vm_state") or "").strip().upper() == "DISABLED":
+                    if rotated:
+                        self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
+                    raise MuseAuthError(
+                        "Muse VM is disabled on this account, cannot generate or chat",
+                        reason="vm_disabled",
+                        cookies=self.cookies,
+                        cookies_exp=self.expires,
+                        rotated=rotated,
                     )
 
                 vm_id = sj.get("vm_id")
                 endpoint_url = sj.get("endpoint_url") or (f"wss://{vm_id}.metaaivm.com/" if vm_id else "")
                 if not vm_id or not endpoint_url:
-                    raise NoiseFallbackError("/api/session 缺少 vm_id 或 endpoint_url")
+                    raise NoiseFallbackError("/api/session missing vm_id or endpoint_url")
 
                 if sj.get("vm_state") != "RUNNING" and sj.get("vm_state") != "DISABLED":
                     try:
@@ -795,17 +957,26 @@ class NoiseClient:
                     "POST", "https://muse.ai/api/hatch/token",
                     headers={**self._http_headers(), "Content-Type": "application/json"},
                     json={"vmAddress": endpoint_url, "vmName": vm_id},
-                    timeout=15, allow_redirects=False, proxies=proxies,
+                    timeout=15, allow_redirects=False, proxies=proxies, proxy_retries=1,
                 )
             except _http_request_errors() as exc:
                 if self.proxy:
-                    raise MuseProxyError(f"账号代理请求 /api/hatch/token 失败 ({type(exc).__name__})；未回退直连") from None
-                raise NoiseFallbackError(f"/api/hatch/token 网络请求失败 ({type(exc).__name__})") from None
+                    raise MuseProxyError(_format_proxy_error("Proxy request to /api/hatch/token failed", exc)) from None
+                raise NoiseFallbackError(f"Network request to /api/hatch/token failed ({type(exc).__name__})") from None
 
             if self.proxy and rt.status_code == 407:
-                raise MuseProxyError("账号代理认证失败 (HTTP 407)")
+                raise MuseProxyError("Proxy auth failed (HTTP 407)")
             if rt.status_code == 401:
-                raise MuseAuthError("会话认证失败 (/api/hatch/token HTTP 401)")
+                raise MuseAuthError("Session expired (/api/hatch/token HTTP 401)")
+            if rt.status_code == 403:
+                try:
+                    err_tj = rt.json()
+                except Exception:
+                    err_tj = None
+                block = classify_auth_block_payload(err_tj)
+                if block:
+                    b_reason, b_msg, b_url = block
+                    raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
             if rt.status_code != 200:
                 raise NoiseFallbackError(f"/api/hatch/token HTTP {rt.status_code}: {rt.text[:200]}")
 
@@ -817,7 +988,7 @@ class NoiseClient:
             tj = rt.json()
             token = tj.get("token") or ""
             if not token:
-                raise NoiseFallbackError("/api/hatch/token 未返回有效 token")
+                raise NoiseFallbackError("/api/hatch/token returned no valid token")
             creds = {
                 "vm_id": vm_id,
                 "endpoint_url": endpoint_url,
@@ -826,11 +997,163 @@ class NoiseClient:
                 "ts": time.monotonic(),
             }
             with _TOKEN_CACHE_LOCK:
-                _TOKEN_CACHE[ckey] = creds
+                _token_cache_set_locked(ckey, creds)
             return creds
 
+    async def afetch_credentials(self, force_refresh: bool = False) -> dict:
+        """Async Noise credential fetch using pooled curl_cffi AsyncSession (zero OS threads)."""
+        from muse2api.engine import (
+            MuseAuthError, MuseGenerationError, MuseProxyError, MuseSessionUnavailable,
+            _amuse_http_request, _format_proxy_error, _http_request_errors,
+            classify_auth_block_payload,
+        )
+        ckey = self._cache_key()
+        seeded_vm = None
+        if not force_refresh:
+            with _TOKEN_CACHE_LOCK:
+                cached = _token_cache_get_locked(ckey)
+                if cached and (time.monotonic() - cached["ts"]) < _TOKEN_TTL_SEC:
+                    if cached.get("token"):
+                        return cached
+                    if cached.get("vm_id"):
+                        seeded_vm = dict(cached)
+
+        proxies = cffi_request_proxies(self.proxy)
+        rotated = False
+        if seeded_vm:
+            vm_id = seeded_vm["vm_id"]
+            endpoint_url = seeded_vm.get("endpoint_url") or f"wss://{vm_id}.metaaivm.com/"
+        else:
+            try:
+                r = await _amuse_http_request(
+                    "GET", "https://muse.ai/api/session",
+                    headers=self._http_headers(), timeout=15,
+                    allow_redirects=False, proxies=proxies, proxy_retries=1,
+                )
+            except _http_request_errors() as exc:
+                if self.proxy:
+                    raise MuseProxyError(_format_proxy_error("Proxy request to /api/session failed", exc)) from None
+                raise MuseGenerationError(f"Network request to /api/session failed ({type(exc).__name__})") from None
+
+            if self.proxy and r.status_code == 407:
+                raise MuseProxyError("Proxy auth failed (HTTP 407)")
+            if r.status_code == 401:
+                raise MuseAuthError("Session expired (/api/session HTTP 401)")
+            if r.status_code == 403:
+                try:
+                    err_j = r.json()
+                except Exception:
+                    err_j = None
+                block = classify_auth_block_payload(err_j)
+                if block:
+                    b_reason, b_msg, b_url = block
+                    raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
+            if r.status_code != 200:
+                raise NoiseFallbackError(f"/api/session HTTP {r.status_code}")
+
+            rotated = self.engine._harvest_response_cookies(r, self.cookies, self.expires, ignore_deletions=True)
+            try:
+                sj = r.json()
+            except ValueError:
+                raise NoiseFallbackError("Invalid non-JSON response on /api/session") from None
+            if not isinstance(sj, dict) or sj.get("status") != "assigned":
+                if rotated:
+                    self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
+                block = classify_auth_block_payload(sj)
+                if block:
+                    b_reason, b_msg, b_url = block
+                    raise MuseAuthError(
+                        b_msg, reason=b_reason, cookies=self.cookies,
+                        cookies_exp=self.expires, rotated=rotated, checkpoint_url=b_url,
+                    )
+                issue = sj.get("vm_resolution_issue") if isinstance(sj, dict) else None
+                retryable = isinstance(issue, dict) and str(issue.get("kind") or "").lower() == "retryable"
+                raise MuseSessionUnavailable(
+                    f"Workspace not assigned yet (status={sj.get('status') if isinstance(sj, dict) else 'bad'})",
+                    self.cookies, self.expires, rotated,
+                    status=str(sj.get("status") or "") if isinstance(sj, dict) else "",
+                    retryable=retryable,
+                )
+
+            if str(sj.get("vm_state") or "").strip().upper() == "DISABLED":
+                if rotated:
+                    self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
+                raise MuseAuthError(
+                    "Muse VM is disabled on this account, cannot generate or chat",
+                    reason="vm_disabled",
+                    cookies=self.cookies,
+                    cookies_exp=self.expires,
+                    rotated=rotated,
+                )
+
+            vm_id = sj.get("vm_id")
+            endpoint_url = sj.get("endpoint_url") or (f"wss://{vm_id}.metaaivm.com/" if vm_id else "")
+            if not vm_id or not endpoint_url:
+                raise NoiseFallbackError("/api/session missing vm_id or endpoint_url")
+
+            if sj.get("vm_state") != "RUNNING" and sj.get("vm_state") != "DISABLED":
+                try:
+                    rw = await _amuse_http_request(
+                        "POST", "https://muse.ai/api/hatch/vm/wake",
+                        headers={**self._http_headers(), "Content-Type": "application/json"},
+                        json={"vm_id": vm_id, "retry_count": 0, "connect_attempt_id": str(uuid.uuid4())},
+                        timeout=10, allow_redirects=False, proxies=proxies,
+                    )
+                    if self.engine._harvest_response_cookies(rw, self.cookies, self.expires, ignore_deletions=True):
+                        rotated = True
+                except Exception:
+                    pass
+
+        try:
+            rt = await _amuse_http_request(
+                "POST", "https://muse.ai/api/hatch/token",
+                headers={**self._http_headers(), "Content-Type": "application/json"},
+                json={"vmAddress": endpoint_url, "vmName": vm_id},
+                timeout=15, allow_redirects=False, proxies=proxies, proxy_retries=1,
+            )
+        except _http_request_errors() as exc:
+            if self.proxy:
+                raise MuseProxyError(_format_proxy_error("Proxy request to /api/hatch/token failed", exc)) from None
+            raise NoiseFallbackError(f"Network request to /api/hatch/token failed ({type(exc).__name__})") from None
+
+        if self.proxy and rt.status_code == 407:
+            raise MuseProxyError("Proxy auth failed (HTTP 407)")
+        if rt.status_code == 401:
+            raise MuseAuthError("Session expired (/api/hatch/token HTTP 401)")
+        if rt.status_code == 403:
+            try:
+                err_tj = rt.json()
+            except Exception:
+                err_tj = None
+            block = classify_auth_block_payload(err_tj)
+            if block:
+                b_reason, b_msg, b_url = block
+                raise MuseAuthError(b_msg, reason=b_reason, checkpoint_url=b_url)
+        if rt.status_code != 200:
+            raise NoiseFallbackError(f"/api/hatch/token HTTP {rt.status_code}: {rt.text[:200]}")
+
+        if self.engine._harvest_response_cookies(rt, self.cookies, self.expires, ignore_deletions=True):
+            rotated = True
+        if rotated:
+            self.engine._report_rotated_cookies(self.account_id, self.cookies, self.expires)
+
+        tj = rt.json()
+        token = tj.get("token") or ""
+        if not token:
+            raise NoiseFallbackError("/api/hatch/token returned no valid token")
+        creds = {
+            "vm_id": vm_id,
+            "endpoint_url": endpoint_url,
+            "token": token,
+            "notary_token": tj.get("notary_token") or "",
+            "ts": time.monotonic(),
+        }
+        with _TOKEN_CACHE_LOCK:
+            _token_cache_set_locked(ckey, creds)
+        return creds
+
     def _open_ws(self, creds: dict):
-        from engine import MuseGenerationError, MuseProxyError
+        from muse2api.engine import MuseGenerationError, MuseProxyError
 
         params = [
             ("vm_id", creds["vm_id"]),
@@ -872,8 +1195,8 @@ class NoiseClient:
         except Exception as exc:
             self.close()
             if self.proxy and any(k in str(exc).lower() for k in ("proxy", "tunnel", "407", "timed out", "connection refused", "reset")):
-                raise MuseProxyError(f"经账号代理连接 Noise 网关失败 ({type(exc).__name__})；未回退直连") from None
-            raise NoiseFallbackError(f"Noise WebSocket 连接失败: {type(exc).__name__}: {str(exc)[:160]}") from None
+                raise MuseProxyError(f"Proxy request to Noise gateway failed ({type(exc).__name__})") from None
+            raise NoiseFallbackError(f"Noise WebSocket connection failed: {type(exc).__name__}: {str(exc)[:160]}") from None
 
         try:
             nx = NoiseXX()
@@ -886,7 +1209,7 @@ class NoiseClient:
             self.send_cs, self.recv_cs = nx.split()
         except Exception as exc:
             self.close()
-            raise NoiseFallbackError(f"Noise 握手失败: {type(exc).__name__}: {str(exc)[:160]}") from None
+            raise NoiseFallbackError(f"Noise handshake failed: {type(exc).__name__}: {str(exc)[:160]}") from None
 
     @staticmethod
     def _startup_wait_budget_sec() -> float:
@@ -907,7 +1230,11 @@ class NoiseClient:
     @staticmethod
     def _is_transient_ws_boot_err(exc: BaseException) -> bool:
         msg = str(exc or "").lower()
-        return any(k in msg for k in ("502 bad gateway", "handshake status 502", "handshake status 503", "503 service", "handshake status 504", "504 gateway"))
+        return any(k in msg for k in (
+            "502 bad gateway", "handshake status 502",
+            "handshake status 503", "503 service",
+            "handshake status 504", "504 gateway",
+        ))
 
     def _consume_wait_budget(self, step_sec: float) -> float:
         rem = getattr(self, "_wait_budget_left", None)
@@ -946,7 +1273,7 @@ class NoiseClient:
                 self._vm_id = creds["vm_id"]
                 return self._vm_id
             except Exception as first_exc:
-                from engine import MuseAuthError, MuseProxyError
+                from muse2api.engine import MuseAuthError, MuseProxyError
                 if isinstance(first_exc, (MuseAuthError, MuseProxyError)):
                     raise
                 if self._is_transient_ws_boot_err(first_exc):
@@ -993,10 +1320,18 @@ class NoiseClient:
         except Exception:
             pass
 
-    def _post_chat_stream(self, items: list[dict], session_id: str, timeout: float = 30.0,
-                          *, one_send: bool = False, on_send=None) -> str:
+    def _post_chat_stream(
+        self,
+        items: list[dict],
+        session_id: str,
+        timeout: float = 30.0,
+        *,
+        one_send: bool = False,
+        on_send=None,
+        on_dispatch=None,
+    ) -> str:
         """Send POST /chat/stream; transparently reconnect once if a warm pooled socket went stale."""
-        from engine import MuseAuthError, MuseGenerationError
+        from muse2api.engine import MuseAuthError, MuseGenerationError
         reused = getattr(self, "_reused_conn", False)
         if one_send and reused:
             # Never write one_send prompt bytes into an unverified idle warm socket.
@@ -1011,6 +1346,8 @@ class NoiseClient:
             transmitted = False
             try:
                 body_bytes = json.dumps({"items": items, "session_id": session_id}).encode("utf-8")
+                if on_dispatch:
+                    on_dispatch()
                 try:
                     sid = self._send_req("POST", "/chat/stream", body=body_bytes)
                     transmitted = True
@@ -1040,35 +1377,35 @@ class NoiseClient:
                         if bc["end_body"]:
                             break
                     elif ev["kind"] == "reset":
-                        if on_send:
-                            on_send()
-                        raise RuntimeError(f"Noise stream {sid} reset: {ev['reset']}")
+                        rst = ev["reset"]
+                        raise RuntimeError(f"Noise stream reset ({rst['code']}): {rst['reason']}")
                 else:
-                    if on_send:
-                        on_send()
-                    raise TimeoutError("Noise request POST /chat/stream timed out")
+                    raise TimeoutError("Noise request timed out waiting for POST /chat/stream")
+
                 body = b"".join(chunks)
+                body_txt = body.decode("utf-8", "replace")
                 if status not in (200, 201, 202):
-                    body_str = body.decode("utf-8", "replace")
-                    if status == 502 and "startup_not_ready" in body_str:
+                    if status == 502 and "startup_not_ready" in body_txt:
                         wait_s = self._consume_wait_budget(startup_steps[min(startup_idx, len(startup_steps) - 1)])
                         if wait_s > 0.01:
                             startup_idx += 1
                             time.sleep(wait_s)
                             continue
-                    msg = f"Noise /chat/stream HTTP {status}: {body_str[:240]}"
                     if status == 401:
-                        raise MuseAuthError(msg)
+                        err_auth = MuseAuthError(f"Noise /chat/stream HTTP 401: {body_txt[:240]}")
+                        err_auth.flowkit_sent = False  # type: ignore[attr-defined]
+                        raise err_auth
                     if one_send:
-                        err = MuseGenerationError(msg)
-                        err.flowkit_sent = False
-                        raise err
-                    err_fb = NoiseFallbackError(msg)
-                    err_fb.flowkit_sent = False
-                    raise err_fb
+                        err_gen = MuseGenerationError(f"Noise /chat/stream HTTP {status}: {body_txt[:240]}")
+                        err_gen.flowkit_sent = False  # type: ignore[attr-defined]
+                        raise err_gen
+                    fb = NoiseFallbackError(f"Noise /chat/stream HTTP {status}: {body_txt[:240]}")
+                    fb.flowkit_sent = False  # type: ignore[attr-defined]
+                    raise fb
+
                 if on_send:
                     on_send()
-                ack_txt = body.decode("utf-8", "replace").strip().splitlines()[0] if body else "{}"
+                ack_txt = body_txt.strip().splitlines()[0] if body else "{}"
                 try:
                     ack = json.loads(ack_txt)
                     if isinstance(ack, dict) and ack.get("session_id"):
@@ -1076,7 +1413,12 @@ class NoiseClient:
                 except Exception:
                     pass
                 return session_id
-            except (MuseAuthError, MuseGenerationError, NoiseFallbackError):
+            except (MuseAuthError, MuseGenerationError, NoiseFallbackError) as known_exc:
+                if hasattr(known_exc, "flowkit_sent"):
+                    raise
+                if transmitted and on_send:
+                    on_send()
+                known_exc.flowkit_sent = transmitted  # type: ignore[attr-defined]
                 raise
             except Exception as exc:
                 if transmitted and on_send:
@@ -1088,9 +1430,10 @@ class NoiseClient:
                     self.connect(reuse_pool=False)
                     continue
                 if one_send and transmitted:
-                    err2 = MuseGenerationError(f"Noise /chat/stream ACK lost after send: {exc}")
-                    err2.flowkit_sent = True
-                    raise err2 from None
+                    err = MuseGenerationError(f"Noise /chat/stream ACK lost after send ({type(exc).__name__})")
+                    err.flowkit_sent = True  # type: ignore[attr-defined]
+                    raise err from None
+                exc.flowkit_sent = transmitted  # type: ignore[attr-defined]
                 raise
 
     def _open_subscribe(self, session_id: str, timeout: float = 15.0) -> tuple[int, str] | None:
@@ -1251,14 +1594,14 @@ class NoiseClient:
         raise TimeoutError(f"Noise download {path} timed out")
 
     def upload_file_chunked(self, rel_path: str, data: bytes, timeout: float = 60.0):
-        from engine import MuseGenerationError
+        from muse2api.engine import MuseGenerationError
         n = len(data)
         if n == 0:
             code, _, body = self.request("POST", "/fs/write", {
                 "path": rel_path, "data_base64": "", "overwrite": True, "append": False, "create_parent": True,
             }, timeout=timeout)
             if code != 200:
-                raise MuseGenerationError(f"上传参考素材失败 (HTTP {code}): {body[:160]!r}")
+                raise MuseGenerationError(f"Failed to upload reference file (HTTP {code}): {body[:160]!r}")
             return
         for idx, offset in enumerate(range(0, n, _FS_WRITE_CHUNK)):
             chunk = data[offset:offset + _FS_WRITE_CHUNK]
@@ -1270,7 +1613,7 @@ class NoiseClient:
                 "create_parent": True,
             }, timeout=timeout)
             if code != 200:
-                raise MuseGenerationError(f"上传参考素材失败 (HTTP {code}): {body[:160]!r}")
+                raise MuseGenerationError(f"Failed to upload reference file (HTTP {code}): {body[:160]!r}")
 
     def delete_file(self, rel_path: str):
         try:
@@ -1278,33 +1621,93 @@ class NoiseClient:
         except Exception:
             pass
 
-    def _prepare_items(self, prompt: str, refs: list[str]) -> tuple[list[dict], set[str], list[str]]:
-        from engine import (
+    def delete_session(self, session_id: str, timeout: float = 15.0) -> bool:
+        """Delete a Muse side-chat session via Noise POST /api/session/delete."""
+        if not session_id:
+            return False
+        try:
+            from muse2api import rust_bridge
+            if rust_bridge.is_running(self.engine.cfg):
+                creds = self._fetch_credentials(force_refresh=False)
+                return bool(rust_bridge.delete_session_via_rust(self, creds, session_id, timeout=timeout))
+        except Exception:
+            pass
+
+        self.connect(reuse_pool=True)
+        can_reuse = False
+        try:
+            for attempt in range(3):
+                code, _, _ = self.request(
+                    "POST",
+                    "/api/session/delete",
+                    {"method": "/api/session/delete", "session_id": session_id},
+                    timeout=timeout,
+                )
+                if 200 <= code < 300:
+                    can_reuse = True
+                    return True
+                if code == 409 and attempt < 2:
+                    time.sleep(0.5)
+                    continue
+                can_reuse = code < 500
+                return False
+            return False
+        except Exception:
+            return False
+        finally:
+            if can_reuse:
+                self.release_to_pool()
+            else:
+                self.close()
+
+    def rename_session(self, session_id: str, title: str, timeout: float = 15.0) -> bool:
+        """Rename a Muse side-chat session via Noise POST /api/session/rename."""
+        if not session_id or not title:
+            return False
+        self.connect(reuse_pool=True)
+        can_reuse = False
+        try:
+            code, _, _ = self.request(
+                "POST",
+                "/api/session/rename",
+                {"method": "/api/session/rename", "session_id": session_id, "title": title[:240]},
+                timeout=timeout,
+            )
+            can_reuse = code < 500
+            return 200 <= code < 300
+        except Exception:
+            return False
+        finally:
+            if can_reuse:
+                self.release_to_pool()
+            else:
+                self.close()
+
+    def _prepare_items(self, prompt: str, refs: list[str],
+                       attachments: list[dict] | None = None) -> tuple[list[dict], set[str], list[str]]:
+        from muse2api.engine import (
+            CHAT_ATTACHMENT_MIME_EXT, MAX_CHAT_ATTACHMENTS, MAX_CHAT_ATTACHMENT_TOTAL_BYTES,
             MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES, REFERENCE_MIME_EXT,
             MuseGenerationError, _MIB,
         )
-        if len(refs) > MAX_REFERENCE_IMAGES:
-            raise MuseGenerationError(f"参考素材最多 {MAX_REFERENCE_IMAGES} 个")
+        atts = list(attachments or ())
+        if atts:
+            if len(refs) + len(atts) > MAX_CHAT_ATTACHMENTS:
+                raise MuseGenerationError(f"Maximum {MAX_CHAT_ATTACHMENTS} chat attachments allowed")
+        elif len(refs) > MAX_REFERENCE_IMAGES:
+            raise MuseGenerationError(f"Maximum {MAX_REFERENCE_IMAGES} reference files allowed")
         items: list[dict] = []
         upload_hashes: set[str] = set()
         uploaded_paths: list[str] = []
         total_bytes = 0
-        for idx, val in enumerate(refs, 1):
-            if not val:
-                continue
-            b64, mime = self.engine._normalize_image(val)
-            if not b64:
-                raise MuseGenerationError(f"第 {idx} 个参考素材读取失败")
-            try:
-                raw = base64.b64decode(b64, validate=True)
-            except (binascii.Error, ValueError):
-                raise MuseGenerationError(f"第 {idx} 个参考素材编码无效") from None
+        max_total = MAX_CHAT_ATTACHMENT_TOTAL_BYTES if atts else MAX_REFERENCE_TOTAL_BYTES
+
+        def _append_file(raw: bytes, b64: str, mime: str, fname: str, ext: str, idx: int, prefix: str):
+            nonlocal total_bytes
             total_bytes += len(raw)
-            if total_bytes > MAX_REFERENCE_TOTAL_BYTES:
-                raise MuseGenerationError(f"参考素材总大小超过 {MAX_REFERENCE_TOTAL_BYTES // _MIB} MiB 限制")
+            if total_bytes > max_total:
+                raise MuseGenerationError(f"Total attachment size exceeds {max_total // _MIB} MiB limit")
             upload_hashes.add(hashlib.sha256(raw).hexdigest())
-            ext = REFERENCE_MIME_EXT.get(mime, ".bin")
-            fname = f"reference_{idx}{ext}"
             if mime.startswith("image/") and len(raw) <= _INLINE_IMAGE_MAX_BYTES:
                 items.append({
                     "type": "image",
@@ -1313,7 +1716,7 @@ class NoiseClient:
                     "filename": fname,
                 })
             else:
-                rel_path = f"user/files/ref_{uuid.uuid4().hex[:12]}_{idx}{ext}"
+                rel_path = f"user/files/{prefix}_{uuid.uuid4().hex[:12]}_{idx}{ext}"
                 self.upload_file_chunked(rel_path, raw)
                 uploaded_paths.append(rel_path)
                 items.append({
@@ -1322,6 +1725,33 @@ class NoiseClient:
                     "path": rel_path,
                     "filename": fname,
                 })
+
+        for idx, val in enumerate(refs, 1):
+            if not val:
+                continue
+            b64, mime = self.engine._normalize_image(val)
+            if not b64:
+                raise MuseGenerationError(f"Failed to read reference file #{idx}")
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except (binascii.Error, ValueError):
+                raise MuseGenerationError(f"Invalid encoding for reference file #{idx}") from None
+            ext = REFERENCE_MIME_EXT.get(mime, ".bin")
+            _append_file(raw, b64, mime, f"reference_{idx}{ext}", ext, idx, "ref")
+
+        for idx, att in enumerate(atts, 1):
+            norm = att if (isinstance(att, dict) and att.get("data_url") and att.get("mime")) else self.engine.normalize_chat_attachment(att)
+            data_url = str(norm["data_url"])
+            _, _, b64 = data_url.partition(",")
+            mime = str(norm["mime"])
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except (binascii.Error, ValueError):
+                raise MuseGenerationError(f"Invalid encoding for chat attachment #{idx}") from None
+            ext = CHAT_ATTACHMENT_MIME_EXT.get(mime, ".bin")
+            fname = str(norm.get("filename") or f"attachment_{idx}{ext}")
+            _append_file(raw, b64, mime, fname, ext, idx, "chat")
+
         if prompt:
             items.append({"type": "text", "text": prompt})
         return items, upload_hashes, uploaded_paths
@@ -1333,6 +1763,17 @@ class NoiseClient:
                 return False
             h = json.loads(b.decode("utf-8", "replace"))
             return self._is_health_payload_idle(h)
+        except Exception:
+            return False
+
+    def _is_daemon_actively_working(self) -> bool:
+        """Fail-safe inverse: True only on HTTP 200 JSON with active background work."""
+        try:
+            c, _, b = self.request("GET", "/health", timeout=5.0)
+            if c != 200:
+                return False
+            h = json.loads(b.decode("utf-8", "replace"))
+            return not self._is_health_payload_idle(h)
         except Exception:
             return False
 
@@ -1379,7 +1820,7 @@ class NoiseClient:
 
     def _download_candidate(self, cand: dict, expect: str, upload_hashes: set[str],
                             deadline: float, on_progress=None) -> dict | None:
-        from engine import MuseGenerationError
+        from muse2api.engine import MuseGenerationError
         ws_path = cand["path"]
         if on_progress:
             try:
@@ -1404,13 +1845,13 @@ class NoiseClient:
                     try:
                         self.connect(reuse_pool=False)
                     except NoiseFallbackError as reconn_exc:
-                        raise MuseGenerationError(f"Noise 下载重连失败: {reconn_exc}") from None
+                        raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
             dl_code, dl_hdrs, byte_len, digest = dl_res
             if dl_code != 200 or byte_len <= 0:
                 os.unlink(tmp_path)
                 return None
             if digest in upload_hashes:
-                log.warning("Noise 命中上传参考素材，忽略并继续等待: %s", ws_path)
+                log.warning("Noise matched an uploaded reference asset, ignoring and continuing to wait: %s", ws_path)
                 os.unlink(tmp_path)
                 return None
             mime = cand.get("mime") or dl_hdrs.get("content-type", "").split(";", 1)[0].strip()
@@ -1418,7 +1859,7 @@ class NoiseClient:
             kind = "video" if ext in _VIDEO_EXTS else "image"
             if expect == "video" and kind != "video":
                 os.unlink(tmp_path)
-                raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})")
+                raise MuseGenerationError(f"Expected video output, got image ({ext})")
             name = f"{uuid.uuid4().hex}{ext}"
             dst = os.path.join(self.engine.cfg.media_dir, name)
             os.replace(tmp_path, dst)
@@ -1436,6 +1877,32 @@ class NoiseClient:
             raise
 
     @staticmethod
+    def _is_commentary_payload(pl: dict) -> bool:
+        """Return True if a Noise chat payload represents internal commentary/narration."""
+        if not isinstance(pl, dict):
+            return False
+        meta = pl.get("metadata")
+        if isinstance(meta, dict):
+            if meta.get("message_kind") == "commentary" or meta.get("recipient") == "commentary":
+                return True
+        return False
+
+    @staticmethod
+    def _extract_status_text(pl: dict) -> str:
+        """Extract non-generic activity_text from an agent.status payload."""
+        if not isinstance(pl, dict):
+            return ""
+        text = str(pl.get("activity_text") or "").strip()
+        code = str(pl.get("activity_code") or "").strip().lower()
+        if not text:
+            return ""
+        if text.lower() in {"is working", "is responding", "working", "responding", "thinking"}:
+            return ""
+        if code in {"online", "idle"}:
+            return ""
+        return text
+
+    @staticmethod
     def _extract_done_text(pl: dict) -> str:
         """Extract assistant text from a delta.message_done payload."""
         if not isinstance(pl, dict):
@@ -1446,6 +1913,8 @@ class NoiseClient:
             for m in (tr.get("messages") or []):
                 if not isinstance(m, dict):
                     continue
+                if NoiseClient._is_commentary_payload(m):
+                    continue
                 for c in (m.get("content") or []):
                     if isinstance(c, dict) and c.get("type") == "text" and c.get("text"):
                         parts.append(str(c["text"]))
@@ -1453,43 +1922,139 @@ class NoiseClient:
                 return "".join(parts).strip()
         return str(pl.get("display_text") or pl.get("content") or "").strip()
 
-    def generate(self, prompt: str, expect: str = "image", timeout: float = 240.0,
-                 on_progress=None, reference_images: list[str] | None = None,
-                 stop_event=None, *, one_send: bool = False, on_send=None) -> dict:
-        from engine import (
+    @staticmethod
+    def _is_local_rust_worker_error(exc: Exception) -> bool:
+        from muse2api.engine import (
+            MuseAuthError, MuseGenerationError, MuseModelRefusalError,
+            MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError,
+            MuseSessionUnavailable,
+        )
+        if isinstance(exc, (
+            MuseAuthError, MuseProxyError, MuseQuotaExhaustedError,
+            MuseServiceBusyError, MuseModelRefusalError, MuseGenerationError,
+            MuseSessionUnavailable, NoiseFallbackError, asyncio.TimeoutError, TimeoutError,
+        )):
+            return False
+        return True
+
+    async def agenerate(
+        self,
+        prompt: str,
+        expect: str = "image",
+        timeout: float = 240.0,
+        on_progress=None,
+        reference_images: list[str] | None = None,
+        *,
+        one_send: bool = False,
+        on_send=None,
+        on_dispatch=None,
+    ) -> dict:
+        """Async zero-thread generation via Rust Noise worker (10k+ concurrent) with Python fallback."""
+        from muse2api import rust_bridge
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        refs_list = list(reference_images or ())
+        sent_flag = [False]
+
+        def _mark_sent():
+            if not sent_flag[0]:
+                sent_flag[0] = True
+                if on_send:
+                    on_send()
+
+        creds = await self.afetch_credentials(force_refresh=False)
+        try:
+            try:
+                return await rust_bridge.agenerate_via_rust(
+                    self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
+                    refs_list, on_progress=on_progress,
+                    one_send=one_send, on_send=_mark_sent, on_dispatch=on_dispatch,
+                )
+            except NoiseFallbackError as fb_exc:
+                if one_send and (sent_flag[0] or getattr(fb_exc, "flowkit_sent", None) is not False):
+                    raise
+                invalidate_token_cache(self.account_id)
+                creds = await self.afetch_credentials(force_refresh=True)
+                return await rust_bridge.agenerate_via_rust(
+                    self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
+                    refs_list, on_progress=on_progress,
+                    one_send=one_send, on_send=_mark_sent, on_dispatch=on_dispatch,
+                )
+        except Exception as rust_exc:
+            rem = deadline - time.monotonic()
+            # When one_send is True, NEVER fall back to Python Noise unless pre-send is provably False!
+            if one_send and (sent_flag[0] or getattr(rust_exc, "flowkit_sent", None) is not False):
+                raise
+            if not self._is_local_rust_worker_error(rust_exc) or rem <= 5.0:
+                raise
+            log.warning("Async Rust Noise worker error, falling back to Python Noise client: %s", rust_exc)
+            return await asyncio.to_thread(
+                self.generate,
+                prompt,
+                expect=expect,
+                timeout=rem,
+                on_progress=on_progress,
+                reference_images=refs_list,
+                _use_rust=False,
+                one_send=one_send,
+                on_send=_mark_sent,
+                on_dispatch=on_dispatch,
+            )
+
+    def generate(
+        self,
+        prompt: str,
+        expect: str = "image",
+        timeout: float = 240.0,
+        on_progress=None,
+        reference_images: list[str] | None = None,
+        stop_event=None,
+        *,
+        _use_rust: bool = True,
+        one_send: bool = False,
+        on_send=None,
+        on_dispatch=None,
+    ) -> dict:
+        from muse2api.engine import (
             MuseGenerationError, MuseModelRefusalError, MuseQuotaExhaustedError, MuseServiceBusyError,
         )
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
+        sent_flag = [False]
+
+        def _mark_sent():
+            if not sent_flag[0]:
+                sent_flag[0] = True
+                if on_send:
+                    on_send()
 
         # Fast-path: delegate to Rust tokio Noise worker when running (zero GIL, 1000+ concurrent).
-        try:
-            import rust_bridge
-            if rust_bridge.is_running(self.engine.cfg) and stop_event is None:
-                creds = self._fetch_credentials(force_refresh=False)
-                try:
-                    return rust_bridge.generate_via_rust(
-                        self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
-                        refs_list, on_progress=on_progress, one_send=one_send, on_send=on_send,
-                    )
-                except NoiseFallbackError as nf_exc:
-                    if one_send and getattr(nf_exc, "flowkit_sent", False):
-                        raise MuseGenerationError(str(nf_exc)) from None
-                    invalidate_token_cache(self.account_id)
-                    creds = self._fetch_credentials(force_refresh=True)
-                    return rust_bridge.generate_via_rust(
-                        self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
-                        refs_list, on_progress=on_progress, one_send=one_send, on_send=on_send,
-                    )
-        except (MuseGenerationError, MuseModelRefusalError, MuseQuotaExhaustedError, MuseServiceBusyError, NoiseFallbackError):
-            raise
-        except Exception as rust_exc:
-            from engine import MuseAuthError, MuseProxyError, MuseSessionUnavailable
-            if isinstance(rust_exc, (MuseAuthError, MuseProxyError, MuseSessionUnavailable)):
-                raise
-            if one_send and getattr(rust_exc, "flowkit_sent", False):
-                raise MuseGenerationError(str(rust_exc)) from None
-            log.warning("Rust Noise worker 异常，回退 Python Noise 客户端: %s", rust_exc)
+        if _use_rust:
+            try:
+                from muse2api import rust_bridge
+                if rust_bridge.is_running(self.engine.cfg) and stop_event is None:
+                    creds = self._fetch_credentials(force_refresh=False)
+                    try:
+                        return rust_bridge.generate_via_rust(
+                            self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
+                            refs_list, on_progress=on_progress,
+                            one_send=one_send, on_send=_mark_sent, on_dispatch=on_dispatch,
+                        )
+                    except NoiseFallbackError as fb_exc:
+                        if one_send and (sent_flag[0] or getattr(fb_exc, "flowkit_sent", None) is not False):
+                            raise
+                        invalidate_token_cache(self.account_id)
+                        creds = self._fetch_credentials(force_refresh=True)
+                        return rust_bridge.generate_via_rust(
+                            self, creds, prompt, expect, max(1.0, deadline - time.monotonic()),
+                            refs_list, on_progress=on_progress,
+                            one_send=one_send, on_send=_mark_sent, on_dispatch=on_dispatch,
+                        )
+            except Exception as rust_exc:
+                if one_send and (sent_flag[0] or getattr(rust_exc, "flowkit_sent", None) is not False):
+                    raise
+                if not self._is_local_rust_worker_error(rust_exc):
+                    raise
+                log.warning("Rust Noise worker error, falling back to Python Noise client: %s", rust_exc)
 
         self.connect(reuse_pool=not one_send)
 
@@ -1497,14 +2062,26 @@ class NoiseClient:
         session_id = str(uuid.uuid4())
         sub_sid: int | None = None
         can_reuse = False
+        turn_texts: list[str] = []
+        turn_tool_evs: list[str] = []
+        _LOCAL_VID_TOOL_RE = re.compile(
+            r"(?:\bffmpeg\b[\s\S]{0,240}?(?:zoompan|xfade|-vf\b|-loop\b|libx264|\.mp4\b|\.webm\b|\.mov\b)|\bmoviepy\b|\bcv2\.VideoWriter\b)",
+            re.I,
+        )
         try:
             items, upload_hashes, uploaded_paths = self._prepare_items(prompt, list(reference_images or ()))
             if time.monotonic() >= deadline:
-                raise MuseGenerationError("任务准备超时，已停止发送")
+                err_prep = MuseGenerationError("Preparation timed out before sending prompt")
+                err_prep.flowkit_sent = False  # type: ignore[attr-defined]
+                raise err_prep
             if stop_event is not None and stop_event.is_set():
-                raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                err_stop = MuseGenerationError("Client disconnected, task stopped")
+                err_stop.flowkit_sent = False  # type: ignore[attr-defined]
+                raise err_stop
 
-            session_id = self._post_chat_stream(items, session_id, timeout=30.0, one_send=one_send, on_send=on_send)
+            session_id = self._post_chat_stream(
+                items, session_id, timeout=30.0, one_send=one_send, on_send=_mark_sent, on_dispatch=on_dispatch
+            )
             if on_progress:
                 try:
                     on_progress(20)
@@ -1523,56 +2100,10 @@ class NoiseClient:
             if sub_open is not None:
                 sub_sid, nd_buf = sub_open
                 last_asst_txt = ""
-                turn_texts: list[str] = []
-                turn_tool_evs: list[str] = []
                 msg_texts: dict[str, list[str]] = {}
                 task_done_at: float | None = None
                 pending_media_seen = False
-                sub_ended = False
                 last_event_at = time.monotonic()
-
-                _LOCAL_VIDEO_TOOL_RE = re.compile(
-                    r"(?:\bffmpeg\b[\s\S]{0,240}?(?:zoompan|xfade|-vf\b|-loop\b|libx264|\.mp4\b|\.webm\b|\.mov\b)"
-                    r"|\bmoviepy\b|\bcv2\.VideoWriter\b)",
-                    re.I,
-                )
-
-                def _note_tool_ev(ev_name: str, payload_obj) -> None:
-                    if not ev_name or ev_name in (
-                        "message.user", "message.assistant", "delta.text_append",
-                        "delta.message_done", "delta.presentation", "agent.status", "task.status",
-                    ):
-                        return
-                    raw_pl = json.dumps(payload_obj, ensure_ascii=False) if isinstance(payload_obj, (dict, list)) else str(payload_obj or "")
-                    m_tool = _LOCAL_VIDEO_TOOL_RE.search(raw_pl)
-                    if m_tool and len(turn_tool_evs) < 4:
-                        turn_tool_evs.append(f"{ev_name}: {m_tool.group(0)[:160]}")
-
-                def _drain_turn_meta_from_nd_buf(buf_str: str) -> None:
-                    for rem_line in (buf_str or "").splitlines():
-                        rem_line = rem_line.strip()
-                        if not rem_line:
-                            continue
-                        try:
-                            robj = json.loads(rem_line)
-                        except Exception:
-                            continue
-                        revn = robj.get("event") or ""
-                        rpl = robj.get("payload") or {}
-                        if revn == "delta.message_done" and isinstance(rpl, dict):
-                            rmid = str(rpl.get("message_id") or "")
-                            rtxt = self._extract_done_text(rpl) or "".join(msg_texts.get(rmid, ())).strip()
-                            if rtxt and (not turn_texts or turn_texts[-1] != rtxt):
-                                turn_texts.append(rtxt)
-                        else:
-                            _note_tool_ev(revn, rpl)
-
-                def _attach_turn_evidence(out_dict: dict) -> dict:
-                    if turn_texts:
-                        out_dict["turn_text"] = " ".join(turn_texts)
-                    if turn_tool_evs:
-                        out_dict["tool_evidence"] = " | ".join(turn_tool_evs)
-                    return out_dict
 
                 while time.monotonic() < deadline:
                     if stop_event is not None and stop_event.is_set():
@@ -1580,7 +2111,7 @@ class NoiseClient:
                             self.request("POST", "/chat/cancel", {"session_id": session_id}, timeout=5.0)
                         except Exception:
                             pass
-                        raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                        raise MuseGenerationError("Client disconnected, task stopped")
 
                     # Process any buffered NDJSON lines before reading next frame.
                     while "\n" in nd_buf:
@@ -1597,6 +2128,16 @@ class NoiseClient:
                         if not isinstance(pl, dict):
                             continue
 
+                        if expect == "video" and evn not in (
+                            "", "message.user", "message.assistant", "delta.text_append",
+                            "delta.message_done", "delta.presentation", "agent.status", "task.status",
+                        ):
+                            m_tv = _LOCAL_VID_TOOL_RE.search(json.dumps(pl, ensure_ascii=False))
+                            if m_tv and len(turn_tool_evs) < 4:
+                                tev = f"{evn}: {m_tv.group(0)[:160]}"
+                                if tev not in turn_tool_evs:
+                                    turn_tool_evs.append(tev)
+
                         if evn == "delta.presentation":
                             cands = _extract_presentation_candidates([{"event_name": "delta.presentation", "payload": pl}], expect)
                             for cand in cands:
@@ -1608,9 +2149,12 @@ class NoiseClient:
                                 sub_sid = None
                                 out = self._download_candidate(cand, expect, upload_hashes, deadline, on_progress=on_progress)
                                 if out:
-                                    _drain_turn_meta_from_nd_buf(nd_buf)
+                                    if turn_texts:
+                                        out["turn_text"] = " ".join(turn_texts)
+                                    if turn_tool_evs:
+                                        out["tool_evidence"] = " | ".join(turn_tool_evs)
                                     can_reuse = True
-                                    return _attach_turn_evidence(out)
+                                    return out
                                 sub_open2 = self._open_subscribe(session_id, timeout=8.0)
                                 if sub_open2:
                                     sub_sid, nd_buf = sub_open2
@@ -1635,7 +2179,18 @@ class NoiseClient:
                             mid = str(pl.get("message_id") or "")
                             txt_piece = pl.get("text")
                             if mid and isinstance(txt_piece, str):
-                                msg_texts.setdefault(mid, []).append(txt_piece)
+                                chunks = msg_texts.setdefault(mid, [])
+                                chunks.append(txt_piece)
+                                acc_txt = "".join(chunks)
+                                if self.engine._streaming_quota_ready(acc_txt):
+                                    try:
+                                        self._send_req("POST", "/chat/cancel", json.dumps({"session_id": session_id}).encode("utf-8"))
+                                    except Exception:
+                                        pass
+                                    raise _with_raw(
+                                        MuseQuotaExhaustedError(self.engine._summarize_model_error(acc_txt, kind="quota")),
+                                        acc_txt,
+                                    )
                         elif evn == "delta.message_done":
                             mid = str(pl.get("message_id") or "")
                             full_txt = self._extract_done_text(pl) or "".join(msg_texts.get(mid, ())).strip()
@@ -1654,9 +2209,11 @@ class NoiseClient:
                                     sub_sid = None
                                     out = self._download_candidate(cand, expect, upload_hashes, deadline, on_progress=on_progress)
                                     if out:
-                                        _drain_turn_meta_from_nd_buf(nd_buf)
+                                        out["turn_text"] = last_asst_txt
+                                        if turn_tool_evs:
+                                            out["tool_evidence"] = " | ".join(turn_tool_evs)
                                         can_reuse = True
-                                        return _attach_turn_evidence(out)
+                                        return out
                                     sub_open2 = self._open_subscribe(session_id, timeout=8.0)
                                     if sub_open2:
                                         sub_sid, nd_buf = sub_open2
@@ -1664,22 +2221,28 @@ class NoiseClient:
                                 if sub_sid is None:
                                     break
                                 if self.engine._media_quota_exhausted(last_asst_txt):
-                                    clean = self.engine._clean_model_text(last_asst_txt, limit=600)
-                                    raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                                    raise _with_raw(
+                                        MuseQuotaExhaustedError(self.engine._summarize_model_error(last_asst_txt, kind="quota")),
+                                        last_asst_txt,
+                                    )
                                 refusal = self.engine._media_refusal_text(last_asst_txt, expect)
                                 if refusal:
-                                    raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
+                                    raise _with_raw(
+                                        MuseModelRefusalError(self.engine._summarize_model_error(refusal, kind="refusal")),
+                                        last_asst_txt,
+                                    )
                                 if (expect == "video" and builtin_sent < 2
                                         and _BUILTIN_PROMPT_RE.search(full_txt)
-                                        and not self.engine._media_quota_exhausted(last_asst_txt)):
+                                        and not self.engine._media_quota_exhausted(full_txt)
+                                        and not self.engine._media_region_blocked(full_txt)
+                                        and not self.engine._media_service_busy(full_txt)):
                                     builtin_sent += 1
-                                    log.info("【Noise 视频通道】助手询问通道选项，自动回复改用内置通道")
+                                    log.info("[Noise Video Channel] Assistant asked for channel selection, auto-replying to use built-in channel")
                                     self._send_req("POST", "/chat/stream", json.dumps({
                                         "session_id": session_id,
-                                        "items": [{"type": "text", "text": "仅本次改用内置通道生成"}],
+                                        "items": [{"type": "text", "text": "Use the built-in Muse video channel for this generation only."}],
                                     }).encode("utf-8"))
                                     task_done_at = None
-                                    turn_texts.clear()
                                     last_asst_txt = ""
                         elif evn == "task.status":
                             st_val = (pl.get("status") or "").lower()
@@ -1691,55 +2254,34 @@ class NoiseClient:
                                 task_done_at = time.monotonic()
                             elif st_val == "running":
                                 task_done_at = None
-                        else:
-                            _note_tool_ev(evn, pl)
 
-                    if sub_sid is None and not nd_buf.strip():
+                    if sub_sid is None:
                         break
 
                     if task_done_at is not None and not pending_media_seen and last_asst_txt:
                         if (time.monotonic() - task_done_at) >= 2.5:
-                            if sub_sid is not None:
-                                self._send_reset(sub_sid)
-                                sub_sid = None
+                            self._send_reset(sub_sid)
+                            sub_sid = None
                             h_code, _, h_body = self.request(
                                 "GET", f"/chat/history?limit=25&session_id={urllib.parse.quote(session_id)}", timeout=10.0,
                             )
+                            hist_evs: list[dict] = []
                             if h_code == 200:
                                 try:
                                     evs = (json.loads(h_body.decode("utf-8", "replace")).get("result") or {}).get("chat_events") or []
-                                    for hev in evs:
-                                        hevn = hev.get("event_name") or hev.get("event") or ""
-                                        if hevn == "message.assistant":
-                                            htxt = (hev.get("display_text") or (hev.get("payload") or {}).get("display_text") or "").strip()
-                                            if htxt and (not turn_texts or turn_texts[-1] != htxt):
-                                                turn_texts.append(htxt)
-                                        else:
-                                            _note_tool_ev(hevn, hev.get("payload") or hev)
+                                    hist_evs = evs
                                     for cand in _extract_presentation_candidates(evs, expect):
                                         if cand["path"] not in seen_paths:
                                             seen_paths.add(cand["path"])
                                             out = self._download_candidate(cand, expect, upload_hashes, deadline, on_progress=on_progress)
                                             if out:
                                                 can_reuse = True
-                                                return _attach_turn_evidence(out)
+                                                return out
                                 except Exception:
                                     pass
                             if self._is_daemon_turn_idle():
-                                clean = self.engine._clean_model_text(last_asst_txt, limit=600)
-                                if self.engine._media_quota_exhausted(last_asst_txt):
-                                    raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
-                                if self.engine._media_service_busy(last_asst_txt):
-                                    raise MuseServiceBusyError(
-                                        f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
-                                refusal = self.engine._media_refusal_text(last_asst_txt, expect)
-                                if refusal:
-                                    raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
-                                raise MuseGenerationError(f"模型未生成媒体，仅返回文本: {clean}")
+                                _raise_classified_failure(self.engine, last_asst_txt, hist_evs, expect)
                             break
-
-                    if sub_ended:
-                        break
 
                     if task_done_at is not None and (time.monotonic() - task_done_at) >= 6.0:
                         self._send_reset(sub_sid)
@@ -1754,7 +2296,7 @@ class NoiseClient:
                         ev = self._recv_frame(timeout=wait_slice)
                     except (TimeoutError, socket.timeout, websocket.WebSocketTimeoutException):
                         if (time.monotonic() - last_event_at) >= 25.0:
-                            log.warning("Noise 订阅静默超时 (25s)，切回历史轮询恢复会话 %s", session_id[:8])
+                            log.warning("Noise subscription silent timeout (25s), falling back to history polling for session %s", session_id[:8])
                             try:
                                 self._send_reset(sub_sid)
                             except Exception:
@@ -1763,16 +2305,15 @@ class NoiseClient:
                             break
                         continue
                     except (websocket.WebSocketException, OSError, RuntimeError) as exc:
-                        log.warning("Noise 订阅流中断 (%s)，切回历史轮询恢复会话 %s", type(exc).__name__, session_id[:8])
+                        log.warning("Noise subscription stream interrupted (%s), falling back to history polling for session %s", type(exc).__name__, session_id[:8])
                         sub_sid = None
                         self.close()
-                        wait_sub = self._consume_wait_budget(1.0)
-                        if wait_sub > 0.01 and self._sleep_cancelable(wait_sub, stop_event):
-                            raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                        if self._sleep_cancelable(1.0, stop_event):
+                            raise MuseGenerationError("Client disconnected, task stopped")
                         try:
                             self.connect(reuse_pool=False)
                         except NoiseFallbackError as reconn_exc:
-                            raise MuseGenerationError(f"Noise 重连失败: {reconn_exc}") from None
+                            raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
                         break
 
                     if ev["stream_id"] != sub_sid:
@@ -1784,12 +2325,10 @@ class NoiseClient:
                             nd_buf += bc["data"].decode("utf-8", "replace")
                         if bc["end_body"]:
                             sub_sid = None
-                            sub_ended = True
-                            continue
+                            break
                     elif ev["kind"] == "reset":
                         sub_sid = None
-                        sub_ended = True
-                        continue
+                        break
 
             # Fallback polling loop (only entered if /chat/subscribe failed, dropped, or closed early).
             last_txt = ""
@@ -1808,7 +2347,7 @@ class NoiseClient:
                         self.request("POST", "/chat/cancel", {"session_id": session_id}, timeout=5.0)
                     except Exception:
                         pass
-                    raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                    raise MuseGenerationError("Client disconnected, task stopped")
 
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -1821,16 +2360,15 @@ class NoiseClient:
                 except (websocket.WebSocketException, OSError, TimeoutError, RuntimeError) as exc:
                     reconnects += 1
                     if reconnects > 3 or time.monotonic() >= deadline:
-                        raise MuseGenerationError(f"Noise 轮询断连 ({type(exc).__name__}): {str(exc)[:140]}") from None
-                    log.warning("Noise 轮询中断，第 %d 次重连并恢复会话 %s", reconnects, session_id[:8])
+                        raise MuseGenerationError(f"Lost connection to Muse VM session ({type(exc).__name__})") from None
+                    log.warning("Noise polling interrupted, reconnect #%d to recover session %s", reconnects, session_id[:8])
                     self.close()
-                    wait_poll = self._consume_wait_budget(1.5)
-                    if wait_poll > 0.01 and self._sleep_cancelable(wait_poll, stop_event):
-                        raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                    if self._sleep_cancelable(1.5, stop_event):
+                        raise MuseGenerationError("Client disconnected, task stopped")
                     try:
                         self.connect(reuse_pool=False)
                     except NoiseFallbackError as reconn_exc:
-                        raise MuseGenerationError(f"Noise 重连失败: {reconn_exc}") from None
+                        raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
                     continue
                 elapsed = time.monotonic() - t_sent
                 if not progress_60 and on_progress and elapsed >= (30.0 if expect == "video" else 12.0):
@@ -1841,7 +2379,7 @@ class NoiseClient:
                         pass
                 if h_code == 404:
                     if elapsed > 30.0:
-                        raise MuseGenerationError("Muse 未建立生成会话 (history 404)")
+                        raise MuseGenerationError("Muse did not create generation session (404)")
                     continue
                 if h_code != 200:
                     continue
@@ -1852,6 +2390,26 @@ class NoiseClient:
                 except Exception:
                     continue
 
+                if expect == "video":
+                    for ev in events:
+                        en = ev.get("event_name") or ""
+                        if en not in (
+                            "", "message.user", "message.assistant", "delta.text_append",
+                            "delta.message_done", "delta.presentation", "agent.status", "task.status",
+                        ):
+                            m_tv = _LOCAL_VID_TOOL_RE.search(json.dumps(ev.get("payload") or {}, ensure_ascii=False))
+                            if m_tv and len(turn_tool_evs) < 4:
+                                tev = f"{en}: {m_tv.group(0)[:160]}"
+                                if tev not in turn_tool_evs:
+                                    turn_tool_evs.append(tev)
+
+                asst_msgs = [e for e in events if e.get("event_name") == "message.assistant"]
+                joined_asst = " ".join(
+                    str(m.get("display_text") or (m.get("payload") or {}).get("display_text") or "").strip()
+                    for m in asst_msgs
+                    if str(m.get("display_text") or (m.get("payload") or {}).get("display_text") or "").strip()
+                )
+
                 cands = _extract_presentation_candidates(events, expect)
                 for cand in cands:
                     ws_path = cand["path"]
@@ -1860,31 +2418,13 @@ class NoiseClient:
                     seen_paths.add(ws_path)
                     out = self._download_candidate(cand, expect, upload_hashes, deadline, on_progress=on_progress)
                     if out:
-                        hist_texts = [
-                            (m.get("display_text") or (m.get("payload") or {}).get("display_text") or "").strip()
-                            for m in events if m.get("event_name") == "message.assistant"
-                        ]
-                        hist_txt = " ".join(t for t in hist_texts if t)
-                        if hist_txt:
-                            out["turn_text"] = hist_txt
-                        hist_tool_re = re.compile(
-                            r"(?:\bffmpeg\b[\s\S]{0,240}?(?:zoompan|xfade|-vf\b|-loop\b|libx264|\.mp4\b|\.webm\b|\.mov\b)"
-                            r"|\bmoviepy\b|\bcv2\.VideoWriter\b)",
-                            re.I,
-                        )
-                        htools = []
-                        for hev in events:
-                            hevn = hev.get("event_name") or hev.get("event") or ""
-                            if hevn and hevn not in ("message.user", "message.assistant", "delta.presentation", "agent.status", "task.status"):
-                                m_ht = hist_tool_re.search(json.dumps(hev.get("payload") or hev, ensure_ascii=False))
-                                if m_ht and len(htools) < 4:
-                                    htools.append(f"{hevn}: {m_ht.group(0)[:160]}")
-                        if htools:
-                            out["tool_evidence"] = " | ".join(htools)
+                        if joined_asst or turn_texts:
+                            out["turn_text"] = joined_asst or " ".join(turn_texts)
+                        if turn_tool_evs:
+                            out["tool_evidence"] = " | ".join(turn_tool_evs)
                         can_reuse = True
                         return out
 
-                asst_msgs = [e for e in events if e.get("event_name") == "message.assistant"]
                 if not asst_msgs:
                     continue
                 if not progress_40 and on_progress:
@@ -1895,12 +2435,7 @@ class NoiseClient:
                         pass
                 latest = asst_msgs[-1]
                 cur_msg_id = str(latest.get("message_id") or "")
-                cur_txt = " ".join(
-                    t for t in (
-                        (m.get("display_text") or (m.get("payload") or {}).get("display_text") or "").strip()
-                        for m in asst_msgs
-                    ) if t
-                )
+                cur_txt = joined_asst or (latest.get("display_text") or (latest.get("payload") or {}).get("display_text") or "").strip()
                 ready = bool(latest.get("display_text_ready"))
                 if not cur_txt:
                     continue
@@ -1917,12 +2452,14 @@ class NoiseClient:
 
                 if (expect == "video" and builtin_sent < 2 and txt_stable >= 2
                         and _BUILTIN_PROMPT_RE.search(cur_txt)
-                        and not self.engine._media_quota_exhausted(cur_txt)):
+                        and not self.engine._media_quota_exhausted(cur_txt)
+                        and not self.engine._media_region_blocked(cur_txt)
+                        and not self.engine._media_service_busy(cur_txt)):
                     builtin_sent += 1
-                    log.info("【Noise 视频通道】助手询问通道选项，自动回复改用内置通道")
+                    log.info("[Noise Video Channel] Assistant asked for channel selection, auto-replying to use built-in channel")
                     self.request("POST", "/chat/stream", {
                         "session_id": session_id,
-                        "items": [{"type": "text", "text": "仅本次改用内置通道生成"}],
+                        "items": [{"type": "text", "text": "Use the built-in Muse video channel for this generation only."}],
                     }, timeout=20.0)
                     last_txt, txt_stable = "", 0
                     continue
@@ -1930,31 +2467,27 @@ class NoiseClient:
                 if self.engine._media_quota_exhausted(cur_txt):
                     quota_stable += 1
                     if quota_stable >= 2 and elapsed > 4.0:
-                        clean = self.engine._clean_model_text(cur_txt)
-                        raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                        raise _with_raw(
+                            MuseQuotaExhaustedError(self.engine._summarize_model_error(cur_txt, kind="quota")),
+                            cur_txt,
+                        )
                     continue
 
                 refusal = self.engine._media_refusal_text(cur_txt, expect)
                 if refusal:
                     refusal_stable += 1
                     if refusal_stable >= 3 and elapsed > 6.0:
-                        raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
+                        raise _with_raw(
+                            MuseModelRefusalError(self.engine._summarize_model_error(refusal, kind="refusal")),
+                            cur_txt,
+                        )
                     continue
 
                 if not self.engine._media_status_pending(cur_txt):
                     if txt_stable >= 6 and elapsed > 8.0 and self._is_daemon_turn_idle():
-                        clean = self.engine._clean_model_text(cur_txt)
-                        if self.engine._media_quota_exhausted(cur_txt):
-                            raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
-                        if self.engine._media_service_busy(cur_txt):
-                            raise MuseServiceBusyError(
-                                f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
-                        refusal = self.engine._media_refusal_text(cur_txt, expect)
-                        if refusal:
-                            raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
-                        raise MuseGenerationError(f"模型未生成媒体，仅返回文本: {clean}")
+                        _raise_classified_failure(self.engine, cur_txt, events, expect)
 
-            raise MuseGenerationError("等待生成超时，未出现新的生成结果")
+            raise MuseGenerationError("Generation timed out with no output media")
         finally:
             if sub_sid is not None:
                 self._send_reset(sub_sid)
@@ -1966,56 +2499,252 @@ class NoiseClient:
             else:
                 self.close()
 
-    def chat_stream(self, prompt: str, timeout: float = 300.0,
-                    stop_event=None, reference_images: list[str] | None = None):
-        from engine import MuseGenerationError
+    async def achat_stream(self, prompt: str, timeout: float = 300.0,
+                           reference_images: list[str] | None = None,
+                           emit_events: bool = False,
+                           session_id: str | None = None, baseline_seq: int = 0,
+                           turn_meta: dict | None = None,
+                           attachments: list[dict] | None = None):
+        """Async zero-thread chat stream via Rust Noise worker (10k+ concurrent)."""
+        from muse2api import rust_bridge
         deadline = time.monotonic() + max(1.0, float(timeout))
         refs_list = list(reference_images or ())
+        atts_list = list(attachments or ())
+        creds = await self.afetch_credentials(force_refresh=False)
+        yielded = False
+        rust_kwargs: dict = {}
+        if emit_events:
+            rust_kwargs["emit_events"] = True
+        if session_id:
+            rust_kwargs["session_id"] = session_id
+        if baseline_seq:
+            rust_kwargs["baseline_seq"] = baseline_seq
+        if turn_meta is not None:
+            rust_kwargs["turn_meta"] = turn_meta
+        if atts_list:
+            rust_kwargs["attachments"] = atts_list
+        try:
+            try:
+                async for piece in rust_bridge.achat_stream_via_rust(
+                    self, creds, prompt, max(1.0, deadline - time.monotonic()),
+                    refs_list, **rust_kwargs,
+                ):
+                    yielded = True
+                    yield piece
+                return
+            except NoiseFallbackError:
+                if yielded:
+                    raise
+                invalidate_token_cache(self.account_id)
+                creds = await self.afetch_credentials(force_refresh=True)
+                async for piece in rust_bridge.achat_stream_via_rust(
+                    self, creds, prompt, max(1.0, deadline - time.monotonic()),
+                    refs_list, **rust_kwargs,
+                ):
+                    yielded = True
+                    yield piece
+                return
+        except Exception as rust_exc:
+            rem = deadline - time.monotonic()
+            if yielded or not self._is_local_rust_worker_error(rust_exc) or rem <= 5.0:
+                raise
+            log.warning("Async Rust Noise chat worker error, falling back to Python Noise client: %s", rust_exc)
+            stop_ev = threading.Event()
+            sync_gen = self.chat_stream(
+                prompt,
+                timeout=rem,
+                stop_event=stop_ev,
+                reference_images=refs_list,
+                emit_events=emit_events,
+                session_id=session_id,
+                baseline_seq=baseline_seq,
+                turn_meta=turn_meta,
+                attachments=atts_list or None,
+                _use_rust=False,
+            )
+            _end = object()
+
+            def _next_piece():
+                try:
+                    return next(sync_gen)
+                except StopIteration:
+                    return _end
+
+            try:
+                while True:
+                    piece = await asyncio.to_thread(_next_piece)
+                    if piece is _end:
+                        return
+                    yielded = True
+                    yield piece
+            finally:
+                stop_ev.set()
+                try:
+                    await asyncio.to_thread(sync_gen.close)
+                except Exception:
+                    pass
+
+    def chat_stream(self, prompt: str, timeout: float = 300.0,
+                    stop_event=None, reference_images: list[str] | None = None,
+                    emit_events: bool = False,
+                    session_id: str | None = None, baseline_seq: int = 0,
+                    turn_meta: dict | None = None,
+                    attachments: list[dict] | None = None,
+                    *, _use_rust: bool = True):
+        from muse2api.engine import MuseGenerationError
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        refs_list = list(reference_images or ())
+        atts_list = list(attachments or ())
 
         # Fast-path: delegate real-time chat stream to Rust tokio Noise worker when running.
-        try:
-            import rust_bridge
-            if rust_bridge.is_running(self.engine.cfg):
-                creds = self._fetch_credentials(force_refresh=False)
-                yielded = False
-                try:
-                    for piece in rust_bridge.chat_stream_via_rust(
-                        self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event,
-                    ):
-                        yielded = True
-                        yield piece
-                    return
-                except NoiseFallbackError:
-                    if yielded:
-                        raise
-                    invalidate_token_cache(self.account_id)
-                    creds = self._fetch_credentials(force_refresh=True)
-                    for piece in rust_bridge.chat_stream_via_rust(
-                        self, creds, prompt, max(1.0, deadline - time.monotonic()),
-                        refs_list, stop_event=stop_event,
-                    ):
-                        yield piece
-                    return
-        except (MuseGenerationError, NoiseFallbackError):
-            raise
-        except Exception as rust_exc:
-            from engine import MuseAuthError, MuseProxyError, MuseSessionUnavailable
-            if isinstance(rust_exc, (MuseAuthError, MuseProxyError, MuseSessionUnavailable)):
-                raise
-            log.warning("Rust Noise chat worker 异常，回退 Python Noise 客户端: %s", rust_exc)
+        if _use_rust:
+            yielded = False
+            try:
+                from muse2api import rust_bridge
+                if rust_bridge.is_running(self.engine.cfg):
+                    creds = self._fetch_credentials(force_refresh=False)
+                    rust_kwargs: dict = {}
+                    if emit_events:
+                        rust_kwargs["emit_events"] = True
+                    if session_id:
+                        rust_kwargs["session_id"] = session_id
+                    if baseline_seq:
+                        rust_kwargs["baseline_seq"] = baseline_seq
+                    if turn_meta is not None:
+                        rust_kwargs["turn_meta"] = turn_meta
+                    if atts_list:
+                        rust_kwargs["attachments"] = atts_list
+                    try:
+                        for piece in rust_bridge.chat_stream_via_rust(
+                            self, creds, prompt, max(1.0, deadline - time.monotonic()),
+                            refs_list, stop_event=stop_event, **rust_kwargs,
+                        ):
+                            yielded = True
+                            yield piece
+                        return
+                    except NoiseFallbackError:
+                        if yielded:
+                            raise
+                        invalidate_token_cache(self.account_id)
+                        creds = self._fetch_credentials(force_refresh=True)
+                        for piece in rust_bridge.chat_stream_via_rust(
+                            self, creds, prompt, max(1.0, deadline - time.monotonic()),
+                            refs_list, stop_event=stop_event, **rust_kwargs,
+                        ):
+                            yielded = True
+                            yield piece
+                        return
+            except Exception as rust_exc:
+                if yielded or not self._is_local_rust_worker_error(rust_exc):
+                    raise
+                log.warning("Rust Noise chat worker error, falling back to Python Noise client: %s", rust_exc)
 
         self.connect(reuse_pool=True)
 
         uploaded_paths: list[str] = []
-        session_id = str(uuid.uuid4())
+        session_id = (session_id or "").strip() or str(uuid.uuid4())
+        max_seq = int(baseline_seq or 0)
         sub_sid: int | None = None
         can_reuse = False
         try:
-            items, _, uploaded_paths = self._prepare_items(prompt, list(reference_images or ()))
+            items, upload_hashes, uploaded_paths = self._prepare_items(
+                prompt, list(reference_images or ()), attachments=atts_list or None
+            )
             session_id = self._post_chat_stream(items, session_id, timeout=30.0)
+            if turn_meta is not None:
+                turn_meta["session_id"] = session_id
+                turn_meta["seq"] = max_seq
 
             sent = ""
+            skipped_ids: set[str] = set()
+            commentary_buf: dict[str, str] = {}
+            last_status = ""
+            seen_media_paths: set[str] = set()
+            pending_media: list[tuple[str, dict]] = []
+
+            def _collect_media(ev_list: list[dict]):
+                if not emit_events:
+                    return
+                for exp in ("video", "image"):
+                    for cand in _extract_presentation_candidates(ev_list, exp):
+                        if cand["path"] not in seen_media_paths:
+                            seen_media_paths.add(cand["path"])
+                            pending_media.append((exp, cand))
+
+            def _flush_chat_media():
+                if not emit_events:
+                    return
+                nonlocal max_seq, sub_sid, can_reuse
+                if sub_sid is not None:
+                    self._send_reset(sub_sid)
+                    sub_sid = None
+                    can_reuse = False
+                is_err_reply = (
+                    self.engine._media_quota_exhausted(sent)
+                    or self.engine._media_region_blocked(sent)
+                    or self.engine._media_service_busy(sent)
+                )
+                if not pending_media and not is_err_reply and (
+                    self.engine._media_status_pending(sent) or self._is_daemon_actively_working()
+                ):
+                    idle_polls = 0
+                    hist_fail = 0
+                    while time.monotonic() < deadline:
+                        if stop_event is not None and stop_event.is_set():
+                            return
+                        try:
+                            hc, _, hb = self.request(
+                                "GET", f"/chat/history?limit=25&session_id={urllib.parse.quote(session_id)}",
+                                timeout=10.0,
+                            )
+                            if hc == 200:
+                                hist_fail = 0
+                                evs = (json.loads(hb.decode("utf-8", "replace")).get("result") or {}).get("chat_events") or []
+                                fresh = []
+                                for e in evs:
+                                    try:
+                                        es = int(e.get("seq") or 0)
+                                        if es > max_seq:
+                                            max_seq = es
+                                            if turn_meta is not None:
+                                                turn_meta["seq"] = max_seq
+                                        if baseline_seq > 0 and 0 < es <= baseline_seq:
+                                            continue
+                                    except (TypeError, ValueError):
+                                        pass
+                                    fresh.append(e)
+                                _collect_media(fresh)
+                            else:
+                                hist_fail += 1
+                        except Exception:
+                            hist_fail += 1
+                        if pending_media or hist_fail >= 3:
+                            break
+                        if self._is_daemon_turn_idle():
+                            idle_polls += 1
+                            if idle_polls >= 2:
+                                break
+                        else:
+                            idle_polls = 0
+                        if self._sleep_cancelable(2.0, stop_event):
+                            return
+                if not pending_media:
+                    return
+                os.makedirs(self.engine.cfg.media_dir, exist_ok=True)
+                for exp, cand in pending_media:
+                    if time.monotonic() >= deadline or (stop_event is not None and stop_event.is_set()):
+                        break
+                    try:
+                        out = self._download_candidate(cand, exp, upload_hashes, deadline)
+                        if out:
+                            yield ("media", {
+                                "filename": out["filename"],
+                                "kind": out["kind"],
+                                "mime": out.get("mime") or "",
+                                "size": int(out.get("size") or 0),
+                            })
+                    except Exception:
+                        pass
             sub_open = self._open_subscribe(session_id, timeout=min(15.0, max(3.0, deadline - time.monotonic())))
             if sub_open is not None:
                 sub_sid, nd_buf = sub_open
@@ -2038,31 +2767,78 @@ class NoiseClient:
                         except Exception:
                             continue
                         evn = obj.get("event") or ""
+                        try:
+                            ev_seq = int(obj.get("seq") or 0)
+                            if ev_seq > max_seq:
+                                max_seq = ev_seq
+                                if turn_meta is not None:
+                                    turn_meta["seq"] = max_seq
+                            if baseline_seq > 0 and 0 < ev_seq <= baseline_seq:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
                         pl = obj.get("payload") or {}
                         if not isinstance(pl, dict):
                             continue
+                        if evn == "delta.presentation":
+                            _collect_media([{"event_name": "delta.presentation", "payload": pl}])
+                            continue
+                        if evn == "agent.status":
+                            if emit_events:
+                                st_txt = self._extract_status_text(pl)
+                                if st_txt and st_txt != last_status:
+                                    last_status = st_txt
+                                    yield ("reasoning", st_txt)
+                            continue
+                        mid = str(pl.get("message_id") or "")
+                        is_comm = self._is_commentary_payload(pl)
+                        if evn == "delta.message_start":
+                            if mid and (is_comm or str(pl.get("role") or "").strip().lower() == "user"):
+                                skipped_ids.add(mid)
+                            continue
                         if evn == "delta.text_append":
                             txt_piece = pl.get("text")
-                            mid = str(pl.get("message_id") or "")
+                            if is_comm or (mid and mid in skipped_ids):
+                                if mid:
+                                    skipped_ids.add(mid)
+                                if emit_events and is_comm and isinstance(txt_piece, str) and txt_piece:
+                                    if mid:
+                                        commentary_buf[mid] = commentary_buf.get(mid, "") + txt_piece
+                                    yield ("reasoning", txt_piece)
+                                continue
                             if isinstance(txt_piece, str) and txt_piece:
                                 if current_mid and mid and mid != current_mid:
-                                    yield "\n\n"
-                                    sent += "\n\n"
+                                    sep = "\n\n"
+                                    sent += sep
+                                    yield ("text", sep) if emit_events else sep
                                 current_mid = mid or current_mid
                                 sent += txt_piece
-                                yield txt_piece
-                        elif evn == "delta.message_done":
+                                yield ("text", txt_piece) if emit_events else txt_piece
+                        elif evn in ("delta.message_done", "message.assistant"):
+                            if is_comm or (mid and mid in skipped_ids):
+                                if mid:
+                                    skipped_ids.add(mid)
+                                if emit_events and is_comm and not commentary_buf.get(mid):
+                                    comm_txt = str(pl.get("display_text") or pl.get("content") or "").strip()
+                                    if comm_txt:
+                                        yield ("reasoning", comm_txt)
+                                continue
                             full_txt = self._extract_done_text(pl)
+                            _collect_media([{"event_name": "message.assistant", "display_text": full_txt, "payload": pl}])
                             if full_txt and not sent:
                                 sent = full_txt
-                                yield full_txt
+                                yield ("text", full_txt) if emit_events else full_txt
                         elif evn == "task.status":
                             st_val = (pl.get("status") or "").lower()
                             sub_cnt = int(pl.get("active_subagent_count") or 0)
-                            if st_val in ("completed", "failed", "idle") and sub_cnt == 0:
+                            ag_id = str(pl.get("agent_id") or "")
+                            root_id = str(pl.get("root_agent_id") or "")
+                            is_subagent_ev = bool(ag_id and root_id and ag_id != root_id)
+                            if not is_subagent_ev and st_val in ("completed", "failed", "idle") and sub_cnt == 0:
                                 self._send_reset(sub_sid)
                                 sub_sid = None
-                                if sent:
+                                if sent or pending_media:
+                                    yield from _flush_chat_media()
                                     can_reuse = True
                                     return
                                 break
@@ -2085,7 +2861,7 @@ class NoiseClient:
                         try:
                             self.connect(reuse_pool=False)
                         except NoiseFallbackError as reconn_exc:
-                            raise MuseGenerationError(f"Noise 对话重连失败: {reconn_exc}") from None
+                            raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
                         break
 
                     if ev["stream_id"] != sub_sid:
@@ -2096,13 +2872,15 @@ class NoiseClient:
                             nd_buf += bc["data"].decode("utf-8", "replace")
                         if bc["end_body"]:
                             sub_sid = None
-                            if sent:
+                            if sent or pending_media:
+                                yield from _flush_chat_media()
                                 can_reuse = True
                                 return
                             break
                     elif ev["kind"] == "reset":
                         sub_sid = None
-                        if sent:
+                        if sent or pending_media:
+                            yield from _flush_chat_media()
                             return
                         break
 
@@ -2127,14 +2905,14 @@ class NoiseClient:
                 except (websocket.WebSocketException, OSError, TimeoutError, RuntimeError) as exc:
                     reconnects += 1
                     if reconnects > 2 or time.monotonic() >= deadline:
-                        raise MuseGenerationError(f"Noise 对话轮询断连 ({type(exc).__name__})") from None
+                        raise MuseGenerationError(f"Lost connection to Muse VM session ({type(exc).__name__})") from None
                     self.close()
                     if self._sleep_cancelable(1.0, stop_event):
                         return
                     try:
                         self.connect(reuse_pool=False)
                     except NoiseFallbackError as reconn_exc:
-                        raise MuseGenerationError(f"Noise 对话重连失败: {reconn_exc}") from None
+                        raise MuseGenerationError(f"Failed to reconnect to Muse VM session: {reconn_exc}") from None
                     continue
                 if h_code != 200:
                     continue
@@ -2142,8 +2920,32 @@ class NoiseClient:
                     events = (json.loads(h_body.decode("utf-8", "replace")).get("result") or {}).get("chat_events") or []
                 except Exception:
                     continue
-                asst_msgs = [e for e in events if e.get("event_name") == "message.assistant"]
-                if not asst_msgs:
+                asst_msgs = [
+                    e for e in events
+                    if e.get("event_name") == "message.assistant"
+                    and not self._is_commentary_payload(e.get("payload") or {})
+                    and not self._is_commentary_payload(e)
+                    and (not baseline_seq or int(e.get("seq") or 0) > baseline_seq)
+                ]
+                for e in events:
+                    try:
+                        ev_seq = int(e.get("seq") or 0)
+                        if ev_seq > max_seq:
+                            max_seq = ev_seq
+                            if turn_meta is not None:
+                                turn_meta["seq"] = max_seq
+                    except (TypeError, ValueError):
+                        pass
+                fresh_evs = []
+                for e in events:
+                    try:
+                        es = int(e.get("seq") or 0)
+                    except (TypeError, ValueError):
+                        es = 0
+                    if not baseline_seq or es == 0 or es > baseline_seq:
+                        fresh_evs.append(e)
+                _collect_media(fresh_evs)
+                if not asst_msgs and not pending_media:
                     continue
                 cur = "\n\n".join(
                     (e.get("display_text") or (e.get("payload") or {}).get("display_text") or "").strip()
@@ -2156,17 +2958,19 @@ class NoiseClient:
                     sent = cur
                     stable = 0
                     if delta:
-                        yield delta
-                elif sent:
+                        yield ("text", delta) if emit_events else delta
+                elif sent or pending_media:
                     stable += 1
                     if all_ready and stable >= 3 and self._is_daemon_turn_idle():
+                        yield from _flush_chat_media()
                         can_reuse = True
                         return
                     if all_ready and stable >= 12:
+                        yield from _flush_chat_media()
                         can_reuse = True
                         return
-            if not sent:
-                raise MuseGenerationError("等待助手回复超时")
+            if not sent and not pending_media:
+                raise MuseGenerationError("Timed out waiting for Muse reply")
         finally:
             if sub_sid is not None:
                 self._send_reset(sub_sid)

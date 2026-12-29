@@ -15,11 +15,13 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import type { ApiFn } from "@/lib/api"
 import { translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type { AutoImportJob, AutoImportRow, Lang, ProxyPoolEntry } from "@/lib/types"
+import { isProxyEligible } from "@/lib/utils"
 
 const DEMO_LINE = "demo.user@example.com|DemoPass123!|JBSWY3DPEHPK3PXP"
 
@@ -39,6 +41,7 @@ interface AutoImportDialogProps {
 interface ParsedItem {
   email: string
   has_2fa?: boolean
+  has_email_otp?: boolean
   existing_id?: string | null
   proxy?: { server: string } | null
 }
@@ -56,12 +59,41 @@ export function AutoImportDialog({
   onPreviewImage,
 }: AutoImportDialogProps) {
   const [lines, setLines] = useState("")
-  const [upsert, setUpsert] = useState(true)
-  const [httpTest, setHttpTest] = useState(true)
-  const [browserTest, setBrowserTest] = useState(true)
-  const [proxyMode, setProxyMode] = useState<"pool" | "default">("pool")
-  const [allowShare, setAllowShare] = useState(true)
-  const [timeoutSec, setTimeoutSec] = useState("300")
+  const [upsert, setUpsert] = usePersistedState<boolean>(
+    "muse2api_ai_upsert",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [saveCreds, setSaveCreds] = usePersistedState<boolean>(
+    "muse2api_ai_save_creds",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [httpTest, setHttpTest] = usePersistedState<boolean>(
+    "muse2api_ai_http_test",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [browserTest, setBrowserTest] = usePersistedState<boolean>(
+    "muse2api_ai_browser_test",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [proxyMode, setProxyMode] = usePersistedState<"pool" | "default">(
+    "muse2api_ai_proxy_mode",
+    "pool",
+    (v): v is "pool" | "default" => v === "pool" || v === "default"
+  )
+  const [allowShare, setAllowShare] = usePersistedState<boolean>(
+    "muse2api_ai_allow_share",
+    true,
+    (v): v is boolean => typeof v === "boolean"
+  )
+  const [timeoutSec, setTimeoutSec] = usePersistedState<string>(
+    "muse2api_ai_timeout",
+    "300",
+    (v): v is string => typeof v === "string"
+  )
 
   const [error, setError] = useState("")
   const [parsedPreview, setParsedPreview] = useState<ParsedItem[] | null>(null)
@@ -126,13 +158,12 @@ export function AutoImportDialog({
   }, [open])
 
   const poolSummary = () => {
-    const enabled = proxies.filter((p) => p.enabled !== false)
+    const enabled = proxies.filter(isProxyEligible)
     if (!enabled.length) return tr("ai_pool_empty")
-    const idle = enabled.filter((p) => !(p.assigned_accounts && p.assigned_accounts.length)).length
     const cap = maxAccountsPerProxy || 5
     const total = enabled.length * cap
     const free = enabled.reduce((acc, p) => acc + Math.max(0, cap - (p.assigned_accounts?.length || 0)), 0)
-    return tr("ai_pool_slots", { free, total, idle, enabled: enabled.length })
+    return tr("ai_pool_slots", { free, total, enabled: enabled.length })
   }
 
   const handleValidate = async (rawOverride?: string) => {
@@ -186,6 +217,7 @@ export function AutoImportDialog({
         body: {
           lines,
           upsert_by_label: upsert,
+          save_credentials: saveCreds,
           proxy_mode: proxyMode,
           allow_proxy_sharing: allowShare,
           run_http_test: httpTest,
@@ -240,6 +272,38 @@ export function AutoImportDialog({
 
   const running = job?.status === "running"
 
+  const rowStatusLabel = (st: string): string => {
+    switch (st) {
+      case "pending":
+        return tr("ai_st_pending")
+      case "logging_in":
+        return tr("ai_st_logging_in")
+      case "needs_human":
+        return tr("ai_st_needs_human")
+      case "testing_http":
+        return tr("ai_st_testing_http")
+      case "testing_browser":
+        return tr("ai_st_testing_browser")
+      case "succeeded":
+        return tr("ai_st_succeeded")
+      case "warning":
+        return tr("ai_st_warning")
+      case "failed":
+        return tr("ai_st_failed")
+      case "skipped":
+        return tr("ai_st_skipped")
+      default:
+        return st
+    }
+  }
+
+  const jobStatusLabel = (st: string): string => {
+    if (st === "running") return tr("ai_job_running")
+    if (st === "finished") return tr("ai_job_finished")
+    if (st === "cancelled") return tr("ai_job_cancelled")
+    return st
+  }
+
   const renderStatus = (row: AutoImportRow) => {
     const st = row.status
     const variant =
@@ -254,7 +318,7 @@ export function AutoImportDialog({
               : "secondary"
     return (
       <div className="space-y-1">
-        <Badge variant={variant}>{st}</Badge>
+        <Badge variant={variant}>{rowStatusLabel(st)}</Badge>
         {row.message && (
           <div className="text-[11px] text-muted-foreground leading-snug max-w-[240px] whitespace-normal">
             {translateServerMessage(row.message, lang)}
@@ -266,19 +330,19 @@ export function AutoImportDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-4xl">
-        <form onSubmit={(e) => void handleStart(e)} className="grid gap-3.5">
-          <DialogHeader>
+      <DialogContent className="flex flex-col sm:max-w-5xl xl:max-w-6xl h-[min(90dvh,60rem)] max-h-[90dvh] overflow-hidden">
+        <form onSubmit={(e) => void handleStart(e)} className="flex min-h-0 flex-1 flex-col gap-3.5">
+          <DialogHeader className="shrink-0">
             <DialogTitle>
               <span>{tr("dlg_ai_title")}</span>
               <InfoHint text={tr("dlg_ai_hint")} />
-              <Badge variant="outline" className="ml-auto font-normal text-[11px]">
+              <Badge variant="outline" className="ml-auto font-normal text-xs">
                 {poolSummary()}
               </Badge>
             </DialogTitle>
           </DialogHeader>
 
-          <div className="grid gap-2">
+          <div className="grid shrink-0 gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label htmlFor="ai-lines">{tr("label_ai_list")}</Label>
               <div className="flex items-center gap-1.5">
@@ -319,103 +383,133 @@ export function AutoImportDialog({
               rows={4}
               value={lines}
               onChange={(e) => setLines(e.target.value)}
-              placeholder={"email|pass|2fa\nemail|pass|2fa|socks5://user:pass@host:1080"}
-              className="font-mono text-xs"
+              placeholder={"email|pass|2fa\nemail|pass|invite_code|cookie\nemail|https://otp.example/read?...|cookie\nemail|https://tempmail.plus/en/?email"}
+              className="max-h-36 font-mono text-[13px] leading-relaxed"
               spellCheck={false}
             />
           </div>
 
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <Checkbox checked={upsert} onCheckedChange={(v) => setUpsert(v === true)} />
-              <span>{tr("opt_ai_upsert")}</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <Checkbox checked={httpTest} onCheckedChange={(v) => setHttpTest(v === true)} />
-              <span>{tr("opt_ai_http")}</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <Checkbox checked={browserTest} onCheckedChange={(v) => setBrowserTest(v === true)} />
-              <span>{tr("opt_ai_browser")}</span>
-            </label>
-            {proxyMode === "pool" && (
+          <div className="grid shrink-0 gap-3 rounded-lg border bg-muted/20 p-3">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[13px]">
               <label className="flex items-center gap-2 cursor-pointer">
-                <Checkbox checked={allowShare} onCheckedChange={(v) => setAllowShare(v === true)} />
-                <span>{tr("opt_ai_share", { n: maxAccountsPerProxy || 5 })}</span>
+                <Checkbox checked={upsert} onCheckedChange={(v) => setUpsert(v === true)} />
+                <span>{tr("opt_ai_upsert")}</span>
               </label>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_140px]">
-            <div className="grid gap-1.5">
-              <Label>{tr("label_ai_strategy")}</Label>
-              <Select value={proxyMode} onValueChange={(v) => setProxyMode(v as "pool" | "default")}>
-                <SelectTrigger className="w-full h-8 text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="pool">{tr("opt_ai_pool")}</SelectItem>
-                  <SelectItem value="default">{tr("opt_ai_default")}</SelectItem>
-                </SelectContent>
-              </Select>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <Checkbox
+                  checked={saveCreds}
+                  onCheckedChange={(v) => setSaveCreds(v === true)}
+                  data-testid="ai-save-creds-checkbox"
+                />
+                <span>{tr("opt_ai_save_creds")}</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <Checkbox checked={httpTest} onCheckedChange={(v) => setHttpTest(v === true)} />
+                <span>{tr("opt_ai_http")}</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <Checkbox checked={browserTest} onCheckedChange={(v) => setBrowserTest(v === true)} />
+                <span>{tr("opt_ai_browser")}</span>
+              </label>
+              {proxyMode === "pool" && (
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Checkbox checked={allowShare} onCheckedChange={(v) => setAllowShare(v === true)} />
+                  <span>{tr("opt_ai_share", { n: maxAccountsPerProxy || 5 })}</span>
+                </label>
+              )}
             </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor="ai-timeout">{tr("label_ai_timeout")}</Label>
-              <Input
-                id="ai-timeout"
-                type="number"
-                min={30}
-                max={900}
-                value={timeoutSec}
-                onChange={(e) => setTimeoutSec(e.target.value)}
-                className="h-8 text-xs font-mono"
-              />
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_160px]">
+              <div className="grid gap-1.5">
+                <Label>{tr("label_ai_strategy")}</Label>
+                <Select value={proxyMode} onValueChange={(v) => setProxyMode(v as "pool" | "default")}>
+                  <SelectTrigger className="w-full min-w-0 h-8.5 text-[13px] bg-background">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="pool">{tr("opt_ai_pool")}</SelectItem>
+                    <SelectItem value="default">{tr("opt_ai_default")}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="ai-timeout">{tr("label_ai_timeout")}</Label>
+                <Input
+                  id="ai-timeout"
+                  type="number"
+                  min={30}
+                  max={900}
+                  value={timeoutSec}
+                  onChange={(e) => setTimeoutSec(e.target.value)}
+                  className="h-8.5 text-[13px] font-mono bg-background"
+                />
+              </div>
             </div>
           </div>
 
           {error && (
-            <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500 whitespace-pre-line">
+            <div role="alert" className="shrink-0 rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-[13px] text-red-500 whitespace-pre-line">
               {error}
             </div>
           )}
 
           {(job || summaryText) && (
-            <div className="text-xs text-muted-foreground tabular-nums">
+            <div className="shrink-0 text-[13px] text-muted-foreground tabular-nums">
               {job
-                ? `${job.status}: ${job.counts?.succeeded || 0}/${job.counts?.total || 0} OK, ${job.counts?.warning || 0} warn, ${job.counts?.failed || 0} fail`
+                ? tr("ai_summary_line", {
+                    status: jobStatusLabel(job.status),
+                    ok: job.counts?.succeeded || 0,
+                    total: job.counts?.total || 0,
+                    warn: job.counts?.warning || 0,
+                    fail: job.counts?.failed || 0,
+                  })
                 : summaryText}
             </div>
           )}
 
-          <div className="max-h-[34dvh] overflow-auto rounded-lg border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>#</TableHead>
-                  <TableHead>{tr("col_account")}</TableHead>
+          <div
+            data-slot="table-container"
+            className="min-h-0 min-w-0 flex-1 overflow-auto rounded-lg border"
+          >
+            <table data-slot="table" className="w-full caption-bottom text-[13px]">
+              <TableHeader className="sticky top-0 z-10 bg-muted [&_tr]:border-b-0 [&_th]:h-10 [&_th]:px-3.5 [&_th]:text-xs [&_th]:shadow-[inset_0_-1px_0_var(--border)]">
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="w-10">#</TableHead>
+                  <TableHead className="min-w-[200px]">{tr("col_account")}</TableHead>
                   <TableHead>2FA</TableHead>
                   <TableHead>{tr("btn_proxy")}</TableHead>
                   <TableHead>{tr("col_status")}</TableHead>
                   <TableHead>{tr("col_ai_checks")}</TableHead>
-                  <TableHead>{tr("col_actions")}</TableHead>
+                  <TableHead className="text-right">{tr("col_actions")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {job?.rows?.length ? (
                   job.rows.map((row) => (
                     <TableRow key={row.index}>
-                      <TableCell className="font-mono">{row.index + 1}</TableCell>
-                      <TableCell className="font-mono">{row.email}</TableCell>
-                      <TableCell>
-                        <Badge variant={row.has_2fa ? "success" : "secondary"}>
-                          {row.has_2fa ? "TOTP" : tr("ai_none")}
+                      <TableCell className="px-3.5 py-2.5 font-mono text-muted-foreground whitespace-nowrap">
+                        {row.index + 1}
+                      </TableCell>
+                      <TableCell className="px-3.5 py-2.5 font-mono">
+                        <div className="max-w-[300px] truncate" title={row.email}>
+                          {row.email}
+                        </div>
+                      </TableCell>
+                      <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
+                        <Badge variant={row.has_2fa ? "success" : row.has_email_otp ? "info" : "secondary"}>
+                          {row.has_2fa ? "TOTP" : row.has_email_otp ? "Email OTP" : tr("ai_none")}
                         </Badge>
                       </TableCell>
-                      <TableCell className="font-mono text-[11px] max-w-[160px] truncate">
-                        {row.proxy?.server || (row.proxy_source === "default" ? tr("proxy_default") : "")}
+                      <TableCell className="px-3.5 py-2.5 font-mono text-xs">
+                        <div
+                          className="max-w-[210px] truncate"
+                          title={row.proxy?.server || ""}
+                        >
+                          {row.proxy?.server || (row.proxy_source === "default" ? tr("proxy_default") : "")}
+                        </div>
                       </TableCell>
-                      <TableCell>{renderStatus(row)}</TableCell>
-                      <TableCell className="font-mono text-[11px] space-y-0.5">
+                      <TableCell className="px-3.5 py-2.5">{renderStatus(row)}</TableCell>
+                      <TableCell className="px-3.5 py-2.5 font-mono text-xs space-y-0.5 whitespace-nowrap">
                         {row.http_test && (
                           <div className={row.http_test.ok ? "text-emerald-500" : "text-amber-500"}>
                             HTTP: {row.http_test.ok ? "OK" : "FAIL"}
@@ -429,8 +523,8 @@ export function AutoImportDialog({
                           </div>
                         )}
                       </TableCell>
-                      <TableCell>
-                        <div className="flex flex-wrap items-center gap-1">
+                      <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
                           {row.login_url && (
                             <Button type="button" size="xs" asChild>
                               <a href={window.location.origin + row.login_url} target="_blank" rel="noopener noreferrer">
@@ -464,35 +558,43 @@ export function AutoImportDialog({
                 ) : parsedPreview?.length ? (
                   parsedPreview.map((it, idx) => (
                     <TableRow key={idx}>
-                      <TableCell className="font-mono">{idx + 1}</TableCell>
-                      <TableCell className="font-mono">{it.email}</TableCell>
-                      <TableCell>
-                        <Badge variant={it.has_2fa ? "success" : "secondary"}>
-                          {it.has_2fa ? "TOTP" : tr("ai_none")}
+                      <TableCell className="px-3.5 py-2.5 font-mono text-muted-foreground whitespace-nowrap">
+                        {idx + 1}
+                      </TableCell>
+                      <TableCell className="px-3.5 py-2.5 font-mono">
+                        <div className="max-w-[300px] truncate" title={it.email}>
+                          {it.email}
+                        </div>
+                      </TableCell>
+                      <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
+                        <Badge variant={it.has_2fa ? "success" : it.has_email_otp ? "info" : "secondary"}>
+                          {it.has_2fa ? "TOTP" : it.has_email_otp ? "Email OTP" : tr("ai_none")}
                         </Badge>
                       </TableCell>
-                      <TableCell className="font-mono text-[11px]">{it.proxy?.server || tr("opt_ai_pool")}</TableCell>
-                      <TableCell>
+                      <TableCell className="px-3.5 py-2.5 font-mono text-xs whitespace-nowrap">
+                        {it.proxy?.server || tr("opt_ai_pool")}
+                      </TableCell>
+                      <TableCell className="px-3.5 py-2.5 whitespace-nowrap">
                         <Badge variant={it.existing_id ? "info" : "secondary"}>
                           {it.existing_id ? tr("ai_update") : tr("ai_new")}
                         </Badge>
                       </TableCell>
-                      <TableCell />
-                      <TableCell />
+                      <TableCell className="px-3.5 py-2.5" />
+                      <TableCell className="px-3.5 py-2.5" />
                     </TableRow>
                   ))
                 ) : (
                   <TableRow>
-                    <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
+                    <TableCell colSpan={7} className="py-12 text-center text-muted-foreground">
                       {tr("empty_accounts")}
                     </TableCell>
                   </TableRow>
                 )}
               </TableBody>
-            </Table>
+            </table>
           </div>
 
-          <DialogFooter>
+          <DialogFooter className="shrink-0">
             {running && (
               <Button type="button" variant="destructive" size="sm" onClick={() => void handleJobAction("cancel")}>
                 <Square className="size-3" />

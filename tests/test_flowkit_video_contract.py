@@ -15,6 +15,7 @@ from unicodedata import normalize
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 # Error excerpts from the ten screenshots, in order and without product details.
@@ -80,7 +81,7 @@ def wait_terminal(app, tid, timeout=10.0):
 async def main(home):
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home, MUSE2API_KEY="test-only",
                       MUSE2API_CONCURRENCY="4", MUSE2API_PUBLIC_BASE="")
-    spec = importlib.util.spec_from_file_location("flowkit_video_contract", ROOT / "app.py")
+    spec = importlib.util.spec_from_file_location("flowkit_video_contract", ROOT / "src" / "muse2api" / "app.py")
     m = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = m
     spec.loader.exec_module(m)
@@ -254,6 +255,10 @@ async def main(home):
     finally:
         for p in reversed(patches):
             p.stop()
+        if hasattr(m, "rust_bridge"):
+            m.rust_bridge.stop()
+        if hasattr(m.store, "close"):
+            m.store.close()
 
 
 if __name__ == "__main__":

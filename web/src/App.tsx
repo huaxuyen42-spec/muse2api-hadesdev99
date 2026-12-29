@@ -11,6 +11,7 @@ import {
   Moon,
   Package,
   Play,
+  Radio,
   Settings,
   Sun,
   Users,
@@ -41,6 +42,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { createApiClient } from "@/lib/api"
+import { buildDiagnosticReport } from "@/lib/diagnostics"
 import {
   checkDesktopUpdate,
   installDesktopUpdate,
@@ -50,6 +52,7 @@ import {
   type DesktopUpdateProgress,
 } from "@/lib/desktop"
 import { loadInitialLang, persistLang, translate, translateServerMessage, type TextKey } from "@/lib/i18n"
+import { usePersistedState } from "@/lib/storage"
 import type {
   Account,
   AccountsResponse,
@@ -62,13 +65,29 @@ import type {
   ProxyPoolEntry,
   ProxyPoolResponse,
   RepoStatus,
+  RuntimeSettings,
   StatusConfig,
   TaskItem,
+  TunnelStatus,
 } from "@/lib/types"
+import { copyToClipboard } from "@/lib/utils"
 
 const KEY_STORE = "muse2api_key"
 const THEME_STORE = "muse2api_theme"
 const DISMISSED_SHA_STORE = "muse2api_dismissed_sha"
+const ALL_ADMIN_TABS: readonly AdminTab[] = [
+  "pool",
+  "proxies",
+  "tasks",
+  "media",
+  "play",
+  "docs",
+  "settings",
+]
+
+function isAdminTab(v: unknown): v is AdminTab {
+  return typeof v === "string" && (ALL_ADMIN_TABS as readonly string[]).includes(v)
+}
 
 function safeReadStorage(key: string): string {
   try {
@@ -88,21 +107,38 @@ export function App() {
   const [bootError, setBootError] = useState(false)
   const [passwordConfigured, setPasswordConfigured] = useState(true)
   const [setupNeedsKey, setSetupNeedsKey] = useState(false)
-  const [activeTab, setActiveTab] = useState<AdminTab>("pool")
+  const [activeTab, setActiveTab] = usePersistedState<AdminTab>(
+    "muse2api_active_tab",
+    "pool",
+    isAdminTab
+  )
+  const [visitedTabs, setVisitedTabs] = useState<Set<AdminTab>>(
+    () => new Set<AdminTab>(["pool", activeTab])
+  )
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
-  const [pageHidden, setPageHidden] = useState(() => document.hidden)
 
   // Data state
   const [accounts, setAccounts] = useState<Account[]>([])
   const [poolStats, setPoolStats] = useState<PoolStats>({})
   const [mediaCount, setMediaCount] = useState(0)
+  const [activeTaskCount, setActiveTaskCount] = useState(0)
+  const [tasksSearchOverride, setTasksSearchOverride] = useState<string | null>(null)
   const [serviceOk, setServiceOk] = useState<boolean | null>(null)
   const [engineLabel, setEngineLabel] = useState("")
-  const [engineActive, setEngineActive] = useState(false)
   const [baseUrl, setBaseUrl] = useState("")
   const [realApiKey, setRealApiKey] = useState("")
   const [queueSettings, setQueueSettings] = useState<GenerationQueueSettings | null>(null)
+  const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
   const [statusConfig, setStatusConfig] = useState<StatusConfig | null>(null)
+  const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus | null>(null)
+  const [statusMeta, setStatusMeta] = useState<{
+    transport?: string
+    rustWorker?: boolean
+    noiseAvailable?: boolean
+    browserRunning?: boolean
+    browserFallbackCount?: number
+    maxConcurrency?: number
+  }>({})
 
   const [proxies, setProxies] = useState<ProxyPoolEntry[]>([])
   const [proxyStats, setProxyStats] = useState<NonNullable<ProxyPoolResponse["stats"]>>({})
@@ -139,6 +175,7 @@ export function App() {
   const langRef = useRef(lang)
   const activeTabRef = useRef(activeTab)
   const authOkRef = useRef(authOK)
+  const upgradingRef = useRef(false)
 
   keyRef.current = apiKey
   langRef.current = lang
@@ -235,34 +272,65 @@ export function App() {
     try {
       const d = await api<{ api_key?: string; base_url?: string }>("/admin/apikey")
       setRealApiKey(d.api_key || "")
-      if (d.base_url) setBaseUrl(d.base_url)
+      if (typeof d.base_url === "string") setBaseUrl(d.base_url)
     } catch {
       // Ignore
     }
   }, [api])
+
+  const loadTunnel = useCallback(async () => {
+    try {
+      const d = await api<TunnelStatus>("/admin/tunnel")
+      if (d && typeof d.mode === "string") setTunnelStatus(d)
+    } catch {
+      // Ignore
+    }
+  }, [api])
+
+  const handleTunnelChange = useCallback(
+    (next: TunnelStatus) => {
+      setTunnelStatus(next)
+      void loadApikey()
+    },
+    [loadApikey]
+  )
 
   const loadStatus = useCallback(async (): Promise<boolean> => {
     try {
       const d = await api<AdminStatusResponse>("/admin/status")
       setServiceOk(true)
       if (d.generation_queue) setQueueSettings(d.generation_queue)
+      if (d.runtime_settings) setRuntimeSettings(d.runtime_settings)
       if (d.config) setStatusConfig(d.config)
+      setStatusMeta({
+        transport: d.transport,
+        rustWorker: Boolean(d.rust_worker),
+        noiseAvailable: Boolean(d.noise_available),
+        browserRunning: Boolean(d.browser_running),
+        browserFallbackCount: Number(d.browser_fallback_count || 0),
+        maxConcurrency: typeof d.max_concurrency === "number" && d.max_concurrency > 0 ? d.max_concurrency : undefined,
+      })
       setMediaCount(d.media_count ?? 0)
-      if (d.base_url) setBaseUrl(d.base_url)
+      if (typeof d.base_url === "string") setBaseUrl(d.base_url)
+      if (d.tunnel && typeof d.tunnel.mode === "string") setTunnelStatus(d.tunnel)
+
+      const statusTasks = Array.isArray((d as { tasks?: TaskItem[] }).tasks)
+        ? ((d as { tasks?: TaskItem[] }).tasks || []).filter((t) =>
+            ["processing", "running", "queued", "pending"].includes(String(t.status || ""))
+          ).length
+        : 0
+      const rustActive = Number(d.rust_active_tasks || 0)
+      setActiveTaskCount(Math.max(rustActive, statusTasks))
 
       if (d.rust_worker) {
-        const active = Number(d.rust_active_tasks || 0)
-        setEngineActive(true)
         setEngineLabel(
           d.browser_running
             ? translate(langRef.current, "engine_rust_browser")
-            : `${translate(langRef.current, "engine_rust")}${active ? ` (${active})` : ""}`
+            : `${translate(langRef.current, "engine_rust")}${rustActive ? ` (${rustActive})` : ""}`
         )
       } else if (d.browser_running) {
-        setEngineActive(true)
         setEngineLabel(translate(langRef.current, "engine_browser"))
       } else {
-        setEngineActive(false)
         setEngineLabel(translate(langRef.current, "engine_idle"))
       }
 
@@ -282,33 +350,43 @@ export function App() {
     async (force = false) => {
       setCheckingUpdate(true)
       try {
+        const jobs: Array<Promise<void>> = []
         if (desktopMode) {
           setDesktopUpdateError("")
-          try {
-            const info = await checkDesktopUpdate()
-            setDesktopUpdate(info)
-            if (force) {
-              toast.info(
-                info.available && info.version
-                  ? `${translate(langRef.current, "upd_available")} (v${info.version})`
-                  : translate(langRef.current, "upd_latest")
-              )
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : "Error"
-            setDesktopUpdateError(msg)
-            if (force) toast.error(msg)
-          }
+          jobs.push(
+            checkDesktopUpdate()
+              .then((info) => {
+                setDesktopUpdate(info)
+                if (force) {
+                  toast.info(
+                    info.available && info.version
+                      ? `${translate(langRef.current, "upd_available")} (v${info.version})`
+                      : translate(langRef.current, "upd_latest")
+                  )
+                }
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : "Error"
+                setDesktopUpdateError(msg)
+                if (force) toast.error(msg)
+              })
+          )
         }
-        const s = await api<RepoStatus>(`/admin/update/check${force ? "?force=true" : ""}`)
-        setRepoStatus(s)
-        if (force && !desktopMode) {
-          const info = getRepoStateInfo(s, (k) => translate(langRef.current, k))
-          if (info.tone === "success") toast.success(info.label)
-          else toast.info(info.label)
-        }
-      } catch {
-        // Ignore unauth or network error
+        jobs.push(
+          api<RepoStatus>(`/admin/update/check${force ? "?force=true" : ""}`)
+            .then((s) => {
+              setRepoStatus(s)
+              if (force && !desktopMode) {
+                const info = getRepoStateInfo(s, (k) => translate(langRef.current, k))
+                if (info.tone === "success") toast.success(info.label)
+                else toast.info(info.label)
+              }
+            })
+            .catch(() => {
+              // Ignore unauth or network error
+            })
+        )
+        await Promise.all(jobs)
       } finally {
         setCheckingUpdate(false)
       }
@@ -319,8 +397,13 @@ export function App() {
   const refreshAll = useCallback(async () => {
     const merged = await loadStatus()
     if (!merged) await loadPool()
-    await Promise.all([loadProxies(), loadApikey(), loadRepoStatus(false)])
-  }, [loadStatus, loadPool, loadProxies, loadApikey, loadRepoStatus])
+    const jobs: Array<Promise<unknown>> = [loadProxies(), loadApikey(), loadRepoStatus(false)]
+    const cur = activeTabRef.current
+    if (cur === "tasks") jobs.push(loadTasks())
+    if (cur === "media" || cur === "play") jobs.push(loadMedia())
+    if (cur === "settings") jobs.push(loadTunnel())
+    await Promise.all(jobs)
+  }, [loadStatus, loadPool, loadProxies, loadApikey, loadRepoStatus, loadTasks, loadMedia, loadTunnel])
 
   const checkAuthStatus = useCallback(async () => {
     setBootError(false)
@@ -400,22 +483,26 @@ export function App() {
     setTasks([])
     setMedia([])
     setRealApiKey("")
+    setTunnelStatus(null)
     setAuthOK(false)
     toast.success(tr("auth_logged_out"))
   }
 
   const executeUpgrade = useCallback(async () => {
+    if (upgradingRef.current) return
+    upgradingRef.current = true
     setUpgrading(true)
+    setUpdateDialogOpen(true)
     if (desktopMode) {
       setDesktopUpdateError("")
       setDesktopProgress({ phase: "downloading", downloaded: 0, total: null })
-      setUpdateDialogOpen(true)
       try {
         await installDesktopUpdate((p) => setDesktopProgress(p))
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Error"
         setDesktopUpdateError(msg)
         toast.error(msg)
+        upgradingRef.current = false
         setUpgrading(false)
         setDesktopProgress(null)
       }
@@ -445,11 +532,13 @@ export function App() {
       window.setTimeout(waitReady, 2500)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error")
+      upgradingRef.current = false
       setUpgrading(false)
     }
   }, [api, desktopMode])
 
   const requestUpgrade = useCallback(() => {
+    if (upgradingRef.current) return
     if (desktopMode) {
       if (!desktopUpdate?.available) return
       setConfirmState({
@@ -460,7 +549,10 @@ export function App() {
         }),
         confirmLabel: tr("upd_btn_upgrade"),
         cancelLabel: tr("btn_cancel"),
-        onConfirm: executeUpgrade,
+        // Hand off asynchronously so ConfirmDialog closes right away and reveals UpdateDialog progress.
+        onConfirm: () => {
+          void executeUpgrade()
+        },
       })
       return
     }
@@ -476,7 +568,9 @@ export function App() {
       }),
       confirmLabel: tr("upd_btn_upgrade"),
       cancelLabel: tr("btn_cancel"),
-      onConfirm: executeUpgrade,
+      onConfirm: () => {
+        void executeUpgrade()
+      },
     })
   }, [desktopMode, desktopUpdate, repoStatus, tr, executeUpgrade])
 
@@ -494,7 +588,6 @@ export function App() {
 
   useEffect(() => {
     const onVis = () => {
-      setPageHidden(document.hidden)
       if (!document.hidden && authOkRef.current === true) {
         void loadStatus().then((merged) => {
           if (!merged) void loadPool()
@@ -504,7 +597,7 @@ export function App() {
     document.addEventListener("visibilitychange", onVis)
 
     const pollTimer = window.setInterval(() => {
-      if (document.hidden) return
+      if (document.hidden || upgradingRef.current) return
       if (authOkRef.current === null) {
         void checkAuthStatus()
         return
@@ -518,7 +611,7 @@ export function App() {
     }, 8000)
 
     const repoTimer = window.setInterval(() => {
-      if (!document.hidden && authOkRef.current === true) void loadRepoStatus(false)
+      if (!document.hidden && !upgradingRef.current && authOkRef.current === true) void loadRepoStatus(false)
     }, 60000)
 
     return () => {
@@ -530,11 +623,18 @@ export function App() {
 
   const switchTab = (tab: AdminTab) => {
     setPreviewItem(null)
+    setVisitedTabs((prev) => {
+      if (prev.has(tab)) return prev
+      const next = new Set(prev)
+      next.add(tab)
+      return next
+    })
     setActiveTab(tab)
     setMobileNavOpen(false)
     if (tab === "proxies") void loadProxies()
     if (tab === "tasks") void loadTasks()
     if (tab === "media" || tab === "play") void loadMedia()
+    if (tab === "settings") void loadTunnel()
   }
 
   if (authOK === null) {
@@ -588,7 +688,7 @@ export function App() {
     {
       label: tr("nav_group_activity"),
       items: [
-        { id: "tasks", label: tr("tab_tasks"), icon: ListChecks },
+        { id: "tasks", label: tr("tab_tasks"), icon: ListChecks, count: activeTaskCount },
         { id: "media", label: tr("tab_media"), icon: ImageIcon, count: mediaCount },
       ],
     },
@@ -605,7 +705,12 @@ export function App() {
   const currentTabTitle =
     navGroups.flatMap((g) => g.items).find((i) => i.id === activeTab)?.label || tr("tab_pool")
 
-  const livePaused = pageHidden || authOK !== true
+  const serverStatusText =
+    serviceOk === false
+      ? tr("server_offline")
+      : activeTaskCount > 0
+        ? tr("server_busy", { n: activeTaskCount })
+        : tr("server_ready")
 
   const renderSidebarNav = () => (
     <div className="flex h-full flex-col">
@@ -657,9 +762,18 @@ export function App() {
                     <span className="truncate">{item.label}</span>
                   </span>
                   {typeof item.count === "number" && item.count > 0 && (
-                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                      {item.count}
-                    </span>
+                    item.id === "tasks" ? (
+                      <span
+                        data-testid="sidebar-active-tasks"
+                        className="rounded-full bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-600 dark:text-amber-400 tabular-nums"
+                      >
+                        {item.count}
+                      </span>
+                    ) : (
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {item.count}
+                      </span>
+                    )
                   )}
                 </button>
               )
@@ -669,27 +783,54 @@ export function App() {
       </nav>
 
       <div className="border-t p-3 space-y-2 text-[11px]">
-        <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5">
-          <span className="flex items-center gap-1.5 text-muted-foreground">
-            <Activity className="size-3.5" />
-            <span>{engineLabel || tr("engine_idle")}</span>
+        <div
+          className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5"
+          title={engineLabel || tr("engine_idle")}
+          data-testid="sidebar-server-status"
+        >
+          <span className="flex items-center gap-1.5 text-muted-foreground truncate">
+            <Activity className="size-3.5 shrink-0" />
+            <span className="truncate">{serverStatusText}</span>
           </span>
           <span
-            className={`size-2 rounded-full ${
+            className={`size-2 rounded-full shrink-0 ${
               serviceOk === false
                 ? "bg-red-500"
-                : engineActive
-                  ? "bg-emerald-500"
-                  : "bg-muted-foreground/50"
+                : activeTaskCount > 0
+                  ? "bg-amber-500 animate-pulse"
+                  : "bg-emerald-500"
             }`}
           />
         </div>
 
-        <div className="flex items-center justify-between px-1 text-muted-foreground">
-          <span className="inline-flex items-center gap-1.5">
-            <span className={`size-1.5 rounded-full ${livePaused ? "bg-amber-500" : "bg-emerald-500"}`} />
-            <span>{livePaused ? tr("live_paused") : tr("live_on")}</span>
-          </span>
+        {(tunnelStatus?.status === "running" || tunnelStatus?.status === "waiting_dns") && (
+          <button
+            type="button"
+            onClick={() => switchTab("settings")}
+            data-testid="sidebar-tunnel-pill"
+            className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 transition-colors cursor-pointer ${
+              tunnelStatus.status === "running"
+                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15"
+                : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/15"
+            }`}
+          >
+            <span className="flex items-center gap-1.5 truncate">
+              <Radio className="size-3.5 shrink-0" />
+              <span className="truncate">
+                {tunnelStatus.status === "running"
+                  ? tr("tunnel_sidebar_on")
+                  : tr("tunnel_sidebar_dns")}
+              </span>
+            </span>
+            <span
+              className={`size-2 rounded-full shrink-0 ${
+                tunnelStatus.status === "running" ? "bg-emerald-500" : "bg-amber-500"
+              }`}
+            />
+          </button>
+        )}
+
+        <div className="flex items-center justify-end px-1 text-muted-foreground">
           <a
             href={repoStatus?.repo_url || "https://github.com/HadesDev99/muse2api"}
             target="_blank"
@@ -739,7 +880,6 @@ export function App() {
                 <SelectContent>
                   <SelectItem value="vi">VI</SelectItem>
                   <SelectItem value="en">EN</SelectItem>
-                  <SelectItem value="zh">ZH</SelectItem>
                 </SelectContent>
               </Select>
 
@@ -816,74 +956,97 @@ export function App() {
               </div>
             )}
 
-            {activeTab === "pool" && (
-              <PoolTab
-                accounts={accounts}
-                stats={poolStats}
-                mediaCount={mediaCount}
-                lang={lang}
-                api={api}
-                tr={tr}
-                onRefresh={loadPool}
-                onOpenImportCookie={() => setImportCookieOpen(true)}
-                onOpenGuidedLogin={(aid) => {
-                  setGuidedAccountId(aid || "")
-                  setGuidedOpen(true)
-                }}
-                onOpenAutoImport={() => setAutoImportOpen(true)}
-                onOpenInvites={() => setInvitesOpen(true)}
-                onOpenAccountProxy={(acc) => setProxyEditAccount(acc)}
-                onConfirm={setConfirmState}
-                onPrompt={setPromptState}
-              />
+            {visitedTabs.has("pool") && (
+              <div className={activeTab === "pool" ? "" : "hidden"} data-tab-panel="pool">
+                <PoolTab
+                  accounts={accounts}
+                  proxies={proxies}
+                  stats={poolStats}
+                  lang={lang}
+                  api={api}
+                  tr={tr}
+                  onRefresh={loadPool}
+                  onOpenImportCookie={() => setImportCookieOpen(true)}
+                  onOpenGuidedLogin={(aid) => {
+                    setGuidedAccountId(aid || "")
+                    setGuidedOpen(true)
+                  }}
+                  onOpenAutoImport={() => setAutoImportOpen(true)}
+                  onOpenInvites={() => setInvitesOpen(true)}
+                  onOpenAccountProxy={(acc) => setProxyEditAccount(acc)}
+                  onOpenProxies={() => switchTab("proxies")}
+                  onViewAccountTasks={(q) => {
+                    setTasksSearchOverride(q)
+                    switchTab("tasks")
+                  }}
+                  onConfirm={setConfirmState}
+                  onPrompt={setPromptState}
+                />
+              </div>
             )}
 
-            {activeTab === "proxies" && (
-              <ProxiesTab
-                proxies={proxies}
-                stats={proxyStats}
-                wireproxyAvailable={wireproxyAvailable}
-                portRange={portRange}
-                maxAccountsPerProxy={maxAccountsPerProxy}
-                lang={lang}
-                api={api}
-                tr={tr}
-                onOpenAddProxy={() => setAddProxyOpen(true)}
-                onApplied={applyProxyPayload}
-                onRefresh={loadProxies}
-                onRefreshPool={loadPool}
-                onConfirm={setConfirmState}
-                onPrompt={setPromptState}
-              />
+            {visitedTabs.has("proxies") && (
+              <div className={activeTab === "proxies" ? "" : "hidden"} data-tab-panel="proxies">
+                <ProxiesTab
+                  proxies={proxies}
+                  stats={proxyStats}
+                  wireproxyAvailable={wireproxyAvailable}
+                  portRange={portRange}
+                  maxAccountsPerProxy={maxAccountsPerProxy}
+                  lang={lang}
+                  api={api}
+                  tr={tr}
+                  onOpenAddProxy={() => setAddProxyOpen(true)}
+                  onApplied={applyProxyPayload}
+                  onRefresh={loadProxies}
+                  onRefreshPool={loadPool}
+                  onConfirm={setConfirmState}
+                  onPrompt={setPromptState}
+                />
+              </div>
             )}
 
-            {activeTab === "tasks" && (
-              <TasksTab
-                tasks={tasks}
-                accounts={accounts}
-                lang={lang}
-                api={api}
-                tr={tr}
-                onRefresh={loadTasks}
-                onConfirm={setConfirmState}
-              />
+            {visitedTabs.has("tasks") && (
+              <div className={activeTab === "tasks" ? "" : "hidden"} data-tab-panel="tasks">
+                <TasksTab
+                  tasks={tasks}
+                  accounts={accounts}
+                  isActive={activeTab === "tasks"}
+                  searchOverride={tasksSearchOverride}
+                  onSearchOverrideConsumed={() => setTasksSearchOverride(null)}
+                  lang={lang}
+                  api={api}
+                  tr={tr}
+                  onRefresh={loadTasks}
+                  onPreview={setPreviewItem}
+                  onConfirm={setConfirmState}
+                />
+              </div>
             )}
 
-            {activeTab === "media" && (
-              <MediaTab
-                media={media}
-                api={api}
-                tr={tr}
-                onRefresh={loadMedia}
-                onPreview={setPreviewItem}
-                onConfirm={setConfirmState}
-              />
+            {visitedTabs.has("media") && (
+              <div className={activeTab === "media" ? "" : "hidden"} data-tab-panel="media">
+                <MediaTab
+                  media={media}
+                  api={api}
+                  tr={tr}
+                  onRefresh={loadMedia}
+                  onPreview={setPreviewItem}
+                  onConfirm={setConfirmState}
+                />
+              </div>
             )}
 
-            <div className={activeTab === "play" ? "" : "hidden"}>
+            <div className={activeTab === "play" ? "" : "hidden"} data-tab-panel="play">
               <PlaygroundTab
                 api={api}
+                lang={lang}
                 media={media}
+                accounts={accounts}
+                serverMaxConcurrency={runtimeSettings?.max_concurrency ?? statusMeta.maxConcurrency}
+                serverQueueTimeout={runtimeSettings?.queue_timeout ?? queueSettings?.queue_timeout}
+                serverVideoTimeout={runtimeSettings?.video_timeout ?? statusConfig?.video_timeout}
+                serverImageTimeout={runtimeSettings?.image_timeout ?? statusConfig?.image_timeout}
                 tr={tr}
                 onRefreshMedia={loadMedia}
                 onMediaCreated={async () => {
@@ -892,35 +1055,81 @@ export function App() {
               />
             </div>
 
-            {activeTab === "docs" && <DocsTab baseUrl={baseUrl} tr={tr} />}
+            {visitedTabs.has("docs") && (
+              <div className={activeTab === "docs" ? "" : "hidden"} data-tab-panel="docs">
+                <DocsTab
+                  baseUrl={baseUrl}
+                  toolProtocolEnabled={Boolean(runtimeSettings?.tool_protocol)}
+                  repoUrl={repoStatus?.repo_url}
+                  repoRef={repoStatus?.repo_ref}
+                  api={api}
+                  tr={tr}
+                />
+              </div>
+            )}
 
-            {activeTab === "settings" && (
-              <SettingsTab
-                baseUrl={baseUrl}
-                realApiKey={realApiKey}
-                passwordConfigured={passwordConfigured}
-                queueSettings={queueSettings}
-                statusConfig={statusConfig}
-                api={api}
-                tr={tr}
-                onKeyRotated={(newKey) => {
-                  setRealApiKey(newKey)
-                  if (keyRef.current) {
-                    keyRef.current = newKey
-                    setApiKeyState(newKey)
-                    try {
-                      localStorage.setItem(KEY_STORE, newKey)
-                    } catch {
-                      // Ignore
+            {visitedTabs.has("settings") && (
+              <div className={activeTab === "settings" ? "" : "hidden"} data-tab-panel="settings">
+                <SettingsTab
+                  baseUrl={baseUrl}
+                  realApiKey={realApiKey}
+                  passwordConfigured={passwordConfigured}
+                  queueSettings={queueSettings}
+                  runtimeSettings={runtimeSettings}
+                  statusConfig={statusConfig}
+                  maxConcurrency={statusMeta.maxConcurrency}
+                  tunnel={tunnelStatus}
+                  lang={lang}
+                  api={api}
+                  tr={tr}
+                  onKeyRotated={(newKey) => {
+                    setRealApiKey(newKey)
+                    if (keyRef.current) {
+                      keyRef.current = newKey
+                      setApiKeyState(newKey)
+                      try {
+                        localStorage.setItem(KEY_STORE, newKey)
+                      } catch {
+                        // Ignore
+                      }
                     }
-                  }
-                }}
-                onPasswordChanged={() => setPasswordConfigured(true)}
-                onQueueSaved={async () => {
-                  await loadStatus()
-                }}
-                onConfirm={setConfirmState}
-              />
+                  }}
+                  onPasswordChanged={() => setPasswordConfigured(true)}
+                  onRuntimeSaved={(next, nextBaseUrl) => {
+                    setRuntimeSettings(next)
+                    setQueueSettings({ queue_timeout: next.queue_timeout })
+                    if (typeof nextBaseUrl === "string") setBaseUrl(nextBaseUrl)
+                  }}
+                  onQueueSaved={async () => {
+                    await loadStatus()
+                  }}
+                  onTunnelChange={handleTunnelChange}
+                  onConfirm={setConfirmState}
+                  onCopyDiagnostics={async () => {
+                    try {
+                      const report = buildDiagnosticReport({
+                        version: repoStatus?.local_version,
+                        lang,
+                        transport: statusMeta.transport,
+                        rustWorker: statusMeta.rustWorker,
+                        noiseAvailable: statusMeta.noiseAvailable,
+                        browserRunning: statusMeta.browserRunning,
+                        browserFallbackCount: statusMeta.browserFallbackCount,
+                        poolStats,
+                        proxyStats,
+                        runtimeSettings,
+                        accounts,
+                        proxies,
+                        tasks,
+                      })
+                      await copyToClipboard(report)
+                      toast.success(tr("toast_diagnostics_copied"))
+                    } catch {
+                      toast.error(tr("toast_copy_fail"))
+                    }
+                  }}
+                />
+              </div>
             )}
           </main>
         </div>
@@ -936,7 +1145,9 @@ export function App() {
 
         <ImportCookieDialog
           open={importCookieOpen}
+          hasProxies={proxies.length > 0}
           onOpenChange={setImportCookieOpen}
+          lang={lang}
           api={api}
           tr={tr}
           onImported={loadPool}
@@ -1001,6 +1212,7 @@ export function App() {
           open={addProxyOpen}
           wireproxyAvailable={wireproxyAvailable}
           portRange={portRange}
+          lang={lang}
           api={api}
           tr={tr}
           onOpenChange={setAddProxyOpen}

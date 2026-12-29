@@ -163,7 +163,13 @@ def resolve_hades_paths(hades_path: Path) -> tuple[Path, Path, Path]:
         db_path = hades_path
         data_dir = db_path.parent
     else:
-        data_dir = hades_path / "data" if (hades_path / "store.py").exists() or not hades_path.name.endswith("data") else hades_path
+        data_dir = (
+            hades_path / "data"
+            if (hades_path / "store.py").exists()
+            or (hades_path / "src" / "muse2api" / "store.py").exists()
+            or not hades_path.name.endswith("data")
+            else hades_path
+        )
         db_path = data_dir / "muse2api.db"
     backup_json = Path(f"{os.path.splitext(str(db_path))[0]}.accounts.backup.json")
     legacy_json = data_dir / "accounts.json"
