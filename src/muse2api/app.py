@@ -2234,6 +2234,8 @@ class VideoRequest(BaseModel):
     files: list | None = None
     image_url: Any = None
     reference_image: str | None = None
+    account_id: str | None = None
+    one_send: bool | None = None
 
 
 class ChatMessage(BaseModel):
@@ -10224,3 +10226,7 @@ async def _shutdown():
     store.flush(checkpoint=True)
     proxy_pool.stop_all()
     engine.stop()
+
+
+from muse2api import flowkit_compat  # noqa: E402
+flowkit_compat.install(sys.modules[__name__])

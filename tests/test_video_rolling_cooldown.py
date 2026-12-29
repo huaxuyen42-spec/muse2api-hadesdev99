@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-with tempfile.TemporaryDirectory() as home:
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
     os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home,
                       MUSE2API_KEY="test-only")
     spec = importlib.util.spec_from_file_location("video_rolling_cooldown_candidate", ROOT / "src" / "muse2api" / "app.py")
@@ -69,14 +69,14 @@ with tempfile.TemporaryDirectory() as home:
     assert picked["id"] == a3["id"], f"expected lowest-24h-count account {a3['id']}, got {picked['id']}"
     print("PASS: video scheduler prefers lowest 24h completed video count")
 
-    # 3. Rolling cooldown duration calculation & escalation.
+    # 3. Exact 24h cooldown duration calculation & non-shortening invariant.
     until1 = app.store.mark_video_cooldown(a1["id"], "滚动 24 小时视频额度已耗尽", mode="quota")
     delta1 = until1 - int(time.time())
-    assert 5400 <= delta1 <= 6000, f"expected ~1.5h+5m rolling cooldown, got {delta1}s"
+    assert 86350 <= delta1 <= 86450, f"expected exact 24h cooldown, got {delta1}s"
 
     until2 = app.store.mark_video_cooldown(a1["id"], "仍在耗尽周期内", mode="quota")
     delta2 = until2 - int(time.time())
-    assert delta2 >= 7100, f"expected >=2h escalated cooldown on streak=2, got {delta2}s"
+    assert until2 >= until1 and delta2 >= 86350, f"expected >=24h preserved cooldown, got {delta2}s"
 
     # Cooling account is skipped for video, yet still usable for image & chat.
     assert app.store.pick_account(kind="video", exclude_ids={a2["id"], a3["id"]}, record_use=False) is None
@@ -158,17 +158,17 @@ with tempfile.TemporaryDirectory() as home:
     assert app.store.is_video_cooling(a1_obj), "restart-interrupted task must not mask prior quota failure"
     print("PASS: startup seeding ignores restart interruptions and restores rolling cooldown")
 
-    # 8. 7-day video limit cooldown escalates 6h -> 12h -> 24h AND woken streak>=1 accounts stay behind healthy streak=0 accounts.
+    # 8. 7-day video limit cooldown locks exact 168h idempotently AND woken streak>=1 accounts stay behind healthy streak=0 accounts.
     app.store.clear_video_cooldown(a1["id"])
     app.store.clear_video_cooldown(a2["id"])
     app.store.clear_video_cooldown(a3["id"])
     now = int(time.time())
     u7_1 = app.store.mark_video_cooldown(a1["id"], "近 7 天视频额度已达上限", mode="quota")
-    assert 6 * 3600 - 30 <= (u7_1 - now) <= 6 * 3600 + 30, f"1st 7d hit must cool 6h, got {u7_1 - now}s"
+    assert 7 * 86400 - 30 <= (u7_1 - now) <= 7 * 86400 + 30, f"1st 7d hit must cool 168h, got {u7_1 - now}s"
     u7_2 = app.store.mark_video_cooldown(a1["id"], "last 7 days limit reached", mode="quota")
-    assert 12 * 3600 - 30 <= (u7_2 - now) <= 12 * 3600 + 30, f"2nd 7d hit must cool 12h, got {u7_2 - now}s"
+    assert u7_2 == u7_1, f"2nd 7d hit while active must preserve exact 168h lock, got {u7_2} vs {u7_1}"
     u7_3 = app.store.mark_video_cooldown(a1["id"], "7-day video limit reached", mode="quota")
-    assert 24 * 3600 - 30 <= (u7_3 - now) <= 24 * 3600 + 30, f"3rd 7d hit must cool 24h, got {u7_3 - now}s"
+    assert u7_3 == u7_1, f"3rd 7d hit while active must preserve exact 168h lock, got {u7_3} vs {u7_1}"
 
     # Simulate a1 waking from 7d cooldown with 0 recent videos and ancient last_used,
     # while healthy a2/a3 already generated 6 videos today (streak=0).
@@ -176,6 +176,7 @@ with tempfile.TemporaryDirectory() as home:
     a2_ref = app.store.get_account(a2["id"])
     a3_ref = app.store.get_account(a3["id"])
     a1_ref["video_cooldown_until"] = now - 60
+    a1_ref["video_limit_until"] = now - 60
     a1_ref["video_timestamps"] = []
     a1_ref["last_used"] = 1.0
     a2_ref["video_timestamps"] = [now - 600] * 6
@@ -340,33 +341,29 @@ with tempfile.TemporaryDirectory() as home:
     assert listed2[a1["id"]]["video_7d_count"] == 4 and listed2[a1["id"]]["video_24h_count"] == 2, listed2[a1["id"]]
     print("PASS: 7-day video timestamp retention, video_7d_count, and 7d task backfill")
 
-    # 12. 7-day video cooldown: rolling 7d fallback when weekly_reset_at is absent, exact weekly_reset_at when present.
-    # Case A (no weekly_reset_at): oldest video in 7d rolls off in 2h (<6h) -> early unlock in 2h+5m.
+    # 12. 7-day video cooldown: exact 168h lock across all local history profiles (never shortened to 2h/6h/12h/18h/24h).
     app.store.clear_video_cooldown(a2["id"])
     app.store.get_account(a2["id"])["quota"] = None
     oldest_2h_left = now - (7 * 86400 - 2 * 3600)
     app.store.get_account(a2["id"])["video_timestamps"] = [oldest_2h_left, now - 3 * 86400, now - 1800]
     u_early = app.store.mark_video_cooldown(a2["id"], "7-day video limit reached", mode="quota")
-    assert abs((u_early - now) - (2 * 3600 + app.store.VIDEO_QUOTA_BUFFER_SEC)) <= 5, (u_early - now)
+    assert 7 * 86400 - 30 <= (u_early - now) <= 7 * 86400 + 30, (u_early - now)
 
-    # Case B (no weekly_reset_at): >=15 tracked 7d videos whose oldest rolls off in 18h -> wakes at 18h+5m.
     app.store.clear_video_cooldown(a3["id"])
     app.store.get_account(a3["id"])["quota"] = None
     oldest_18h_left = now - (7 * 86400 - 18 * 3600)
     app.store.get_account(a3["id"])["video_timestamps"] = [oldest_18h_left + i * 60 for i in range(app.store.VIDEO_7D_TRACKED_MIN)]
     u_tracked = app.store.mark_video_cooldown(a3["id"], "7-day video limit reached", mode="quota")
-    assert abs((u_tracked - now) - (18 * 3600 + app.store.VIDEO_QUOTA_BUFFER_SEC)) <= 5, (u_tracked - now)
+    assert 7 * 86400 - 30 <= (u_tracked - now) <= 7 * 86400 + 30, (u_tracked - now)
 
-    # Case C (no weekly_reset_at): <15 tracked 7d videos with oldest far away -> escalates 6h -> 12h -> 24h.
     app.store.clear_video_cooldown(a4["id"])
     app.store.get_account(a4["id"])["quota"] = None
     app.store.get_account(a4["id"])["video_timestamps"] = [now - 2 * 86400, now - 86400]
     u_s1 = app.store.mark_video_cooldown(a4["id"], "7-day video limit reached", mode="quota")
     u_s2 = app.store.mark_video_cooldown(a4["id"], "7-day video limit reached", mode="quota")
     u_s3 = app.store.mark_video_cooldown(a4["id"], "7-day video limit reached", mode="quota")
-    assert 6 * 3600 - 30 <= (u_s1 - now) <= 6 * 3600 + 30, (u_s1 - now)
-    assert 12 * 3600 - 30 <= (u_s2 - now) <= 12 * 3600 + 30, (u_s2 - now)
-    assert 24 * 3600 - 30 <= (u_s3 - now) <= 24 * 3600 + 30, (u_s3 - now)
+    assert 7 * 86400 - 30 <= (u_s1 - now) <= 7 * 86400 + 30, (u_s1 - now)
+    assert u_s2 == u_s1 and u_s3 == u_s1, (u_s1, u_s2, u_s3)
 
     # Async HTTP quota refresh updates token quota without clobbering active video cooldown
     # (token weekly_reset_at is decoupled from the independent 7-day video cycle),
@@ -376,7 +373,8 @@ with tempfile.TemporaryDirectory() as home:
 
     def _cap_thread(*args, **kwargs):
         t = orig_thread(*args, **kwargs)
-        threads.append(t)
+        if not kwargs.get("name"):
+            threads.append(t)
         return t
 
     exact_reset_3d = now + 3 * 86400
@@ -598,15 +596,15 @@ with tempfile.TemporaryDirectory() as home:
     p_after_exp = app.store.pick_account(kind="video", exclude_ids={a3["id"], a4["id"]}, record_use=False)
     assert p_after_exp["id"] == a1["id"], f"expired 30s a1 (now 0s) should beat a2 (15s), got {p_after_exp['id']}"
 
-    # 7d cooldown trusts rolling 7d unlock when >=90s tracked even with only 5 videos (5 x 20s = 100s).
+    # 7d cooldown locks exact 168h even when >=90s tracked (5 x 20s = 100s).
     oldest_16h_left = now - (7 * 86400 - 16 * 3600)
     a3_ref = app.store.get_account(a3["id"])
     a3_ref["video_timestamps"] = [oldest_16h_left + i * 120 for i in range(5)]
     a3_ref["video_events"] = [[oldest_16h_left + i * 120, 20] for i in range(5)]
     app.store.clear_video_cooldown(a3["id"])
     u_sec_tracked = app.store.mark_video_cooldown(a3["id"], "7-day video limit reached", mode="quota")
-    assert abs((u_sec_tracked - now) - (16 * 3600 + app.store.VIDEO_QUOTA_BUFFER_SEC)) <= 5, (u_sec_tracked - now)
-    print("PASS: second-based video tracking, scheduling, 24h recovery, backfill, and 90s rolling unlock")
+    assert 7 * 86400 - 30 <= (u_sec_tracked - now) <= 7 * 86400 + 30, (u_sec_tracked - now)
+    print("PASS: second-based video tracking, scheduling, 24h recovery, backfill, and exact 168h lock")
 
     # 16. Independent 7-day video cycle (first-video anchored), offline rollover, token-rollover isolation,
     # mid-cycle early server-reset detection, and exact video-cycle cooldowns.
@@ -669,7 +667,7 @@ with tempfile.TemporaryDirectory() as home:
     assert p_off["id"] == a3["id"], f"offline-rolled fresh a3 (0s, streak 0) must beat a1 (20s), got {p_off['id']}"
 
     # 16C: Unannounced mid-cycle server reset (weekly_used_pct drops 63% -> 0% while token week is still active):
-    # zeroes cycle usage, clears 7d cooldown and streak, while keeping region cooldown intact.
+    # zeroes cycle usage while strictly preserving active 168h video cooldown and region cooldown intact.
     a4_ref = app.store.get_account(a4["id"])
     a4_ref["video_cycle_start"] = now - 3 * 86400
     a4_ref["video_cycle_anchored"] = True
@@ -678,12 +676,12 @@ with tempfile.TemporaryDirectory() as home:
     a4_ref["video_events"] = [[now - 3600, 60], [now - 2400, 60]]
     app.store._index_account(a4_ref, now=now)
     u_wk = app.store.mark_video_cooldown(a4["id"], "7-day video limit reached", mode="quota")
-    assert abs((u_wk - now) - (4 * 86400 + app.store.VIDEO_QUOTA_BUFFER_SEC)) <= 5, (u_wk - now)
+    assert 7 * 86400 - 30 <= (u_wk - now) <= 7 * 86400 + 30, (u_wk - now)
     app.store.update_quota(a4["id"], {"found": True, "weekly_used_pct": 0, "weekly_reset_at": now + 4 * 86400, "checked_at": now})
-    assert not app.store.is_video_cooling(a4_ref), "early mid-cycle server reset must wake account from 7d cooldown"
-    assert int(a4_ref.get("video_quota_streak") or 0) == 0
+    assert app.store.is_video_cooling(a4_ref), "0% token reset must NEVER shorten or clear active 168h video cooldown"
     listed_early = {x["id"]: x for x in app.store.list_accounts()}
     assert listed_early[a4["id"]]["video_7d_sec"] == 0, listed_early[a4["id"]]
+    app.store.clear_video_cooldown(a4["id"])
 
     # Region cooldown must NOT be cleared by an early quota reset.
     a4_ref["quota"] = {"found": True, "weekly_used_pct": 50, "weekly_reset_at": now + 4 * 86400, "checked_at": now - 600}
@@ -752,11 +750,11 @@ with tempfile.TemporaryDirectory() as home:
     a4_ref["quota"] = {"found": True, "weekly_used_pct": 90, "weekly_reset_at": now - 60, "checked_at": now - 3600}
     app.store._index_account(a4_ref, now=now)
     u_vid_3h = app.store.mark_video_cooldown(a4["id"], "7-day video limit reached", mode="quota")
-    assert abs((u_vid_3h - now) - (3 * 3600 + app.store.VIDEO_QUOTA_BUFFER_SEC)) <= 5, (u_vid_3h - now)
+    assert 7 * 86400 - 30 <= (u_vid_3h - now) <= 7 * 86400 + 30, (u_vid_3h - now)
     # Token quota rolls over to +7d and drops to 2% while video cycle still has 3h left:
     app.store.update_quota(a4["id"], {"found": True, "weekly_used_pct": 2, "weekly_reset_at": now + 7 * 86400, "checked_at": now})
     assert app.store.is_video_cooling(a4_ref), "token rollover must NOT prematurely clear 7d video cooldown"
-    assert abs((a4_ref["video_cooldown_until"] - now) - (3 * 3600 + app.store.VIDEO_QUOTA_BUFFER_SEC)) <= 5
+    assert a4_ref["video_cooldown_until"] == u_vid_3h
     listed_tok_roll = {x["id"]: x for x in app.store.list_accounts()}[a4["id"]]
     assert listed_tok_roll["video_7d_sec"] == 120, "token rollover must NOT hide active 7d video usage"
     assert listed_tok_roll["video_cycle_reset_at"] == v_start + 7 * 86400
@@ -765,13 +763,13 @@ with tempfile.TemporaryDirectory() as home:
     listed_recal = {x["id"]: x for x in app.store.list_accounts()}[a4["id"]]
     assert listed_recal["video_7d_sec"] == 15 and listed_recal["video_7d_count"] == 1, listed_recal
     assert abs(listed_recal["video_cycle_reset_at"] - (now + 7 * 86400)) <= 5
-    # Clock-skew guard: hitting 7d limit 10s after video_cycle_end cools 30m instead of 6h.
+    # Hitting 7d limit 10s after video_cycle_end still locks exact 168h under FlowKit invariant.
     a4_ref["video_cycle_start"] = now - 7 * 86400 - 10
     a4_ref["video_cycle_anchored"] = True
     a4_ref["video_timestamps"] = []
     a4_ref["video_events"] = []
     u_skew_vid = app.store.mark_video_cooldown(a4["id"], "7-day video limit reached", mode="quota")
-    assert 1700 <= (u_skew_vid - now) <= 1900, f"expected 30m clock-skew cooldown, got {u_skew_vid - now}s"
+    assert 7 * 86400 - 30 <= (u_skew_vid - now) <= 7 * 86400 + 30, f"expected 168h cooldown, got {u_skew_vid - now}s"
     app.store.clear_video_cooldown(a4["id"])
 
     # (iii) Timeout and 24h cooldowns survive mid-cycle quota reset untouched; only weekly/generic quota cooldown clears.
@@ -798,6 +796,8 @@ with tempfile.TemporaryDirectory() as home:
     a4_ref["quota"] = {"found": True, "weekly_used_pct": 60, "weekly_reset_at": 0, "checked_at": now - 600}
     app.store.mark_video_cooldown(a4["id"], "Video quota reached", mode="quota")
     app.store.update_quota(a4["id"], {"found": True, "weekly_used_pct": 0, "weekly_reset_at": 0, "checked_at": now + 60})
+    assert app.store.is_video_cooling(a4_ref), "0% token reset must NOT auto-clear 24h video cooldown"
+    app.store.clear_video_cooldown(a4["id"])
     assert not app.store.is_video_cooling(a4_ref)
     assert int(a4_ref.get("video_cycle_floor_ts") or 0) <= int(time.time()), "future checked_at must be clamped to now"
     # Browser-quota (no weekly_reset_at) clip finished at the exact same second as floor_ts must be kept (inclusive).
@@ -873,15 +873,16 @@ with tempfile.TemporaryDirectory() as home:
     app.store.seed_video_history_from_tasks()
     assert len(a1_ref["video_events"]) == 2 and sum(d for _, d in a1_ref["video_events"]) == 105, a1_ref["video_events"]
     assert a1_ref["video_cooldown_reason"] == "7-day video limit reached", a1_ref["video_cooldown_reason"]
-    assert a1_ref["video_cooldown_until"] == (now - 3 * 86400) + 7 * 86400 + app.store.VIDEO_QUOTA_BUFFER_SEC, a1_ref["video_cooldown_until"]
+    assert a1_ref["video_cooldown_until"] == now + 6 * 86400, a1_ref["video_cooldown_until"]
 
-    # (vi) bulk_update_accounts with quota triggers reset signals too.
+    # (vi) bulk_update_accounts with quota triggers usage reset signals without prematurely clearing active 168h cooldown.
     a3_ref["quota"] = {"found": True, "weekly_used_pct": 65, "weekly_reset_at": now + 4 * 86400, "checked_at": now - 600}
     app.store.mark_video_cooldown(a3["id"], "7-day video limit reached", mode="quota")
     app.store.bulk_update_accounts([
         (a3["id"], {"quota": {"found": True, "weekly_used_pct": 0, "weekly_reset_at": now + 4 * 86400, "checked_at": now}})
     ])
-    assert not app.store.is_video_cooling(a3_ref), "bulk_update_accounts must run quota reset detection"
+    assert app.store.is_video_cooling(a3_ref), "bulk_update_accounts must NOT clear active 168h video cooldown"
+    app.store.clear_video_cooldown(a3["id"])
 
     # (vii) Keep-alive skip branch schedules hourly lightweight HTTP quota probe ONLY for weekly-cooling accounts,
     # and ignores non-cooling, region-cooling, timeout-cooling, and 24h-cooling accounts.
@@ -947,7 +948,7 @@ with tempfile.TemporaryDirectory() as home:
         idx = int(sess.split("_")[1])
         if idx < 8:
             # Hold all 8 slots briefly during Tick 1 so #8 and #9 hit the busy semaphore.
-            probe_gate.wait(timeout=2.0)
+            probe_gate.wait(timeout=10.0)
             if idx < 4:
                 raise RuntimeError("simulated proxy timeout")
             return {"quota": {"found": False}, "rotated": False}
@@ -988,8 +989,11 @@ with tempfile.TemporaryDirectory() as home:
         assert len(threads) == 2, f"expected only #8 and #9 to run on Tick 2, got {len(threads)}"
 
     assert all(probe_counts.get(f"cool_{i}") == 1 for i in range(10)), f"each account must be probed once: {probe_counts}"
-    assert not app.store.is_video_cooling(app.store.get_account(pool10[8]["id"])), "cool_8 must wake on early reset"
-    assert not app.store.is_video_cooling(app.store.get_account(pool10[9]["id"])), "cool_9 must wake on early reset"
-    print("PASS: weekly-cycle tracking, offline rollover, early server-reset detection, fair hourly probes, and exact reset cooldowns")
+    assert app.store.get_account(pool10[8]["id"])["quota"]["weekly_used_pct"] == 0
+    assert app.store.get_account(pool10[9]["id"])["quota"]["weekly_used_pct"] == 0
+    assert app.store.is_video_cooling(app.store.get_account(pool10[8]["id"])), "cool_8 168h lock must survive 0% token probe"
+    assert app.store.is_video_cooling(app.store.get_account(pool10[9]["id"])), "cool_9 168h lock must survive 0% token probe"
+    print("PASS: weekly-cycle tracking, offline rollover, fair hourly probes, and strict 168h cooldown preservation")
+    app.store.close()
 
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

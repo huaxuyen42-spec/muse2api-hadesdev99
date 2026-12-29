@@ -1,5 +1,7 @@
 # MUSE2API
 
+> **FlowKit Compatible Edition (`v2.2.1-compat`)**: Bản fork phát triển từ [HadesDev99/muse2api](https://github.com/HadesDev99/muse2api) (`v2.2.1`, giấy phép [MIT](LICENSE)), bổ sung lớp tương thích `src/muse2api/flowkit_compat.py` cho FlowKit (`Idempotency-Key`, `one_send`, `sent=None` SQLite fencing, cooldown `1h / 24h / 168h`, `MUSE2API_FLOWKIT_PROFILE=1`). Xem [NOTICE](NOTICE) và hướng dẫn cài đặt Windows / Rust / Nâng cấp / Rollback tại [docs/FLOWKIT_WINDOWS_GUIDE.md](docs/FLOWKIT_WINDOWS_GUIDE.md).
+
 <p align="center">
   <img src="https://img.shields.io/badge/Version-2.2.1-brightgreen" alt="Version 2.2.1" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue?logo=python" alt="Python Version" />

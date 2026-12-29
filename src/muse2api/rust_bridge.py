@@ -149,15 +149,23 @@ class _AsyncRustPool:
         except Exception:
             pass
 
-    async def acquire(self, host: str, port: int, connect_timeout: float = 10.0) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, bool]:
+    async def acquire(
+        self,
+        host: str,
+        port: int,
+        connect_timeout: float = 10.0,
+        *,
+        allow_reuse: bool = True,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, bool]:
         key = (host, port)
         now = time.monotonic()
-        q = self._idle.get(key)
-        while q:
-            reader, writer, ts = q.pop()
-            if (now - ts) < _ASYNC_POOL_IDLE_TTL and not writer.is_closing() and not reader.at_eof():
-                return reader, writer, True
-            self._close_writer(writer)
+        if allow_reuse:
+            q = self._idle.get(key)
+            while q:
+                reader, writer, ts = q.pop()
+                if (now - ts) < _ASYNC_POOL_IDLE_TTL and not writer.is_closing() and not reader.at_eof():
+                    return reader, writer, True
+                self._close_writer(writer)
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, limit=_ASYNC_STREAM_LIMIT),
             timeout=connect_timeout,
@@ -199,6 +207,15 @@ def _get_async_pool() -> _AsyncRustPool:
 
 
 def close_async_pool() -> None:
+    global _SESSION
+    with _SESSION_LOCK:
+        sess = _SESSION
+        _SESSION = None
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -259,7 +276,14 @@ async def _read_chunked_bytes(reader: asyncio.StreamReader, deadline: float):
         yield data
 
 
-async def _async_post_json(cfg, path: str, payload: dict, timeout: float) -> dict:
+async def _async_post_json(
+    cfg,
+    path: str,
+    payload: dict,
+    timeout: float,
+    *,
+    one_send: bool = False,
+) -> dict:
     host, port = _parse_worker_host_port(cfg)
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     req_head = (
@@ -267,15 +291,27 @@ async def _async_post_json(cfg, path: str, payload: dict, timeout: float) -> dic
         f"Host: {host}:{port}\r\n"
         f"Content-Type: application/json\r\n"
         f"Content-Length: {len(body)}\r\n"
-        f"Connection: keep-alive\r\n\r\n"
+        f"Connection: {'close' if one_send else 'keep-alive'}\r\n\r\n"
     ).encode("ascii")
     pool = _get_async_pool()
     deadline = time.monotonic() + max(5.0, float(timeout))
+    max_attempts = 1 if one_send else 2
 
-    for attempt in range(2):
-        reader, writer, reused = await pool.acquire(host, port, connect_timeout=min(10.0, max(1.0, deadline - time.monotonic())))
-        send_t0 = time.monotonic()
+    for attempt in range(max_attempts):
         try:
+            reader, writer, reused = await pool.acquire(
+                host,
+                port,
+                connect_timeout=min(10.0, max(1.0, deadline - time.monotonic())),
+                allow_reuse=not one_send,
+            )
+        except Exception as exc:
+            exc.flowkit_sent = False  # type: ignore[attr-defined]
+            raise
+        send_t0 = time.monotonic()
+        bytes_written = False
+        try:
+            bytes_written = True
             writer.write(req_head)
             writer.write(body)
             await asyncio.wait_for(writer.drain(), timeout=min(15.0, max(1.0, deadline - time.monotonic())))
@@ -283,9 +319,9 @@ async def _async_post_json(cfg, path: str, payload: dict, timeout: float) -> dic
             status, headers = await _read_http_head(reader, rem)
         except Exception as exc:
             pool._close_writer(writer)
-            # Only retry immediate stale-keepalive EOF/reset before the worker starts executing.
             is_stale_conn = (
-                reused
+                not one_send
+                and reused
                 and attempt == 0
                 and isinstance(exc, (ConnectionError, EOFError, asyncio.IncompleteReadError))
                 and (time.monotonic() - send_t0) < _STALE_KEEPALIVE_RETRY_WINDOW_SEC
@@ -293,6 +329,8 @@ async def _async_post_json(cfg, path: str, payload: dict, timeout: float) -> dic
             )
             if is_stale_conn:
                 continue
+            if one_send and bytes_written:
+                exc.flowkit_sent = True  # type: ignore[attr-defined]
             raise
 
         try:
@@ -309,17 +347,25 @@ async def _async_post_json(cfg, path: str, payload: dict, timeout: float) -> dic
                 rem = max(1.0, deadline - time.monotonic())
                 resp_body = await asyncio.wait_for(reader.read(), timeout=rem)
                 headers["connection"] = "close"
-        except Exception:
+        except Exception as exc:
             pool._close_writer(writer)
+            if one_send:
+                exc.flowkit_sent = True  # type: ignore[attr-defined]
             raise
 
-        if headers.get("connection", "").lower() == "close":
+        if one_send or headers.get("connection", "").lower() == "close":
             pool._close_writer(writer)
         else:
             pool.release(host, port, reader, writer)
 
         if status < 200 or status >= 300:
-            raise _RustWorkerHTTPError(status, resp_body[:512].decode("utf-8", "replace"))
+            err_body = resp_body[:512].decode("utf-8", "replace")
+            http_err = _RustWorkerHTTPError(status, err_body)
+            if one_send and not _is_legacy_ref_schema_422(status, err_body):
+                http_err.flowkit_sent = True  # type: ignore[attr-defined]
+            else:
+                http_err.flowkit_sent = False  # type: ignore[attr-defined]
+            raise http_err
         return json.loads(resp_body.decode("utf-8"))
     raise RuntimeError("Rust worker request failed after retry")
 
@@ -389,6 +435,8 @@ def health(cfg=None, timeout: float = 1.0) -> dict | None:
 
 def is_running(cfg=None, *, blocking: bool = True) -> bool:
     global _LAST_RESTART_AT, _LAST_HEALTH_PROBE_AT
+    if (os.environ.get("MUSE2API_RUST_WORKER", "1") or "1").strip() == "0":
+        return False
     should_restart = False
     rc: int | str | None = None
     with _LOCK:
@@ -604,25 +652,37 @@ def _prepare_refs_payload(
     return out
 
 
-def _raise_worker_error(kind: str, message: str):
+def _raise_worker_error(
+    kind: str,
+    message: str,
+    *,
+    sent: bool | None = None,
+    raw_text: str | None = None,
+):
     from muse2api.engine import (
         MuseAuthError, MuseGenerationError, MuseModelRefusalError,
         MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError,
     )
     from muse2api.noise_client import NoiseFallbackError
     if kind == "auth":
-        raise MuseAuthError(message)
-    if kind == "proxy":
-        raise MuseProxyError(message)
-    if kind == "quota":
-        raise MuseQuotaExhaustedError(message)
-    if kind == "busy":
-        raise MuseServiceBusyError(message)
-    if kind == "refusal":
-        raise MuseModelRefusalError(message)
-    if kind == "fallback":
-        raise NoiseFallbackError(message)
-    raise MuseGenerationError(message)
+        exc: Exception = MuseAuthError(message)
+    elif kind == "proxy":
+        exc = MuseProxyError(message)
+    elif kind == "quota":
+        exc = MuseQuotaExhaustedError(message)
+    elif kind == "busy":
+        exc = MuseServiceBusyError(message)
+    elif kind == "refusal":
+        exc = MuseModelRefusalError(message)
+    elif kind == "fallback":
+        exc = NoiseFallbackError(message)
+    else:
+        exc = MuseGenerationError(message)
+    if sent is not None:
+        exc.flowkit_sent = bool(sent)  # type: ignore[attr-defined]
+    if raw_text:
+        exc.flowkit_raw_text = str(raw_text)  # type: ignore[attr-defined]
+    raise exc
 
 
 def generate_via_rust(
@@ -633,6 +693,10 @@ def generate_via_rust(
     timeout: float,
     reference_images: list[str],
     on_progress=None,
+    *,
+    one_send: bool = False,
+    on_send=None,
+    on_dispatch=None,
 ) -> dict:
     """Delegate Noise generate + push subscribe + disk download to Rust worker."""
     from muse2api.engine import cleanup_spooled_refs
@@ -657,29 +721,72 @@ def generate_via_rust(
             "timeout": max(5.0, float(timeout)),
             "media_dir": client.engine.cfg.media_dir,
             "refs": refs_payload,
+            "one_send": bool(one_send),
         }
-        resp = _get_session().post(
-            f"{worker_url(client.engine.cfg)}/v1/generate",
-            json=payload,
-            timeout=max(30.0, float(timeout) + 30.0),
-        )
-        if (
-            resp.status_code == 422
-            and _has_path_refs(refs_payload)
-            and _is_legacy_ref_schema_422(resp.status_code, resp.text)
-        ):
-            _mark_legacy_ref_worker("HTTP 422 missing data_base64")
-            payload["refs"] = _inline_spooled_refs(refs_payload)
+        req_timeout = max(30.0, float(timeout) + 30.0)
+        if on_dispatch:
+            on_dispatch()
+        try:
             resp = _get_session().post(
                 f"{worker_url(client.engine.cfg)}/v1/generate",
                 json=payload,
-                timeout=max(30.0, float(timeout) + 30.0),
+                timeout=req_timeout,
             )
-        resp.raise_for_status()
+            if (
+                resp.status_code == 422
+                and _has_path_refs(refs_payload)
+                and _is_legacy_ref_schema_422(resp.status_code, resp.text)
+            ):
+                # Verified pre-handler Axum serde rejection (0 Noise frames sent): safe to inline refs once.
+                _mark_legacy_ref_worker("HTTP 422 missing data_base64")
+                payload["refs"] = _inline_spooled_refs(refs_payload)
+                resp = _get_session().post(
+                    f"{worker_url(client.engine.cfg)}/v1/generate",
+                    json=payload,
+                    timeout=req_timeout,
+                )
+            resp.raise_for_status()
+        except requests.exceptions.ConnectTimeout as exc:
+            exc.flowkit_sent = False  # type: ignore[attr-defined]
+            raise
+        except requests.exceptions.ConnectionError as exc:
+            # ConnectionRefused before write vs Reset after write: when one_send is set, only a pure
+            # connect-refused error is provably unsent; post-send resets stay uncertain (sent=True).
+            msg_low = str(exc).lower()
+            is_refused = "connection refused" in msg_low or "actively refused" in msg_low or "10061" in msg_low
+            if one_send and not is_refused:
+                if on_send:
+                    on_send()
+                exc.flowkit_sent = True  # type: ignore[attr-defined]
+            else:
+                exc.flowkit_sent = False  # type: ignore[attr-defined]
+            raise
+        except requests.Timeout as exc:
+            if one_send and on_send:
+                on_send()
+            err = RuntimeError(f"Rust worker HTTP timeout: {exc}")
+            err.flowkit_sent = True if one_send else None  # type: ignore[attr-defined]
+            raise err from None
+        except requests.HTTPError as exc:
+            if one_send:
+                if on_send:
+                    on_send()
+                exc.flowkit_sent = True  # type: ignore[attr-defined]
+            raise
+
         data = resp.json()
         if data.get("ok"):
+            if on_send:
+                on_send()
             return data["result"]
-        _raise_worker_error(str(data.get("error_kind") or "generation"), str(data.get("message") or "Rust worker error"))
+        if data.get("sent") is True and on_send:
+            on_send()
+        _raise_worker_error(
+            str(data.get("error_kind") or "generation"),
+            str(data.get("message") or "Rust worker error"),
+            sent=data.get("sent"),
+            raw_text=data.get("raw_text"),
+        )
     finally:
         cleanup_spooled_refs(temp_files)
 
@@ -870,6 +977,10 @@ async def agenerate_via_rust(
     timeout: float,
     reference_images: list[str],
     on_progress=None,
+    *,
+    one_send: bool = False,
+    on_send=None,
+    on_dispatch=None,
 ) -> dict:
     """Async zero-thread delegation of Noise generate + push subscribe + download to Rust worker."""
     from muse2api.engine import cleanup_spooled_refs
@@ -899,16 +1010,24 @@ async def agenerate_via_rust(
             "timeout": max(5.0, float(timeout)),
             "media_dir": client.engine.cfg.media_dir,
             "refs": refs_payload,
+            "one_send": bool(one_send),
         }
+        if on_dispatch:
+            on_dispatch()
         try:
             data = await _async_post_json(
                 client.engine.cfg,
                 "/v1/generate",
                 payload,
                 timeout=max(30.0, float(timeout) + 30.0),
+                one_send=one_send,
             )
         except _RustWorkerHTTPError as exc:
-            if _is_legacy_ref_schema_422(exc.status, exc.body_text) and _has_path_refs(refs_payload):
+            if (
+                _is_legacy_ref_schema_422(exc.status, exc.body_text)
+                and _has_path_refs(refs_payload)
+                and getattr(exc, "flowkit_sent", False) is False
+            ):
                 _mark_legacy_ref_worker("HTTP 422 missing data_base64")
                 payload["refs"] = await asyncio.to_thread(_inline_spooled_refs, refs_payload)
                 data = await _async_post_json(
@@ -916,14 +1035,27 @@ async def agenerate_via_rust(
                     "/v1/generate",
                     payload,
                     timeout=max(30.0, float(timeout) + 30.0),
+                    one_send=one_send,
                 )
             else:
+                if one_send and getattr(exc, "flowkit_sent", None) is not False and on_send:
+                    on_send()
                 raise
+        except Exception as exc:
+            if one_send and getattr(exc, "flowkit_sent", None) is True and on_send:
+                on_send()
+            raise
         if data.get("ok"):
+            if on_send:
+                on_send()
             return data["result"]
+        if data.get("sent") is True and on_send:
+            on_send()
         _raise_worker_error(
             str(data.get("error_kind") or "generation"),
             str(data.get("message") or "Rust worker error"),
+            sent=data.get("sent"),
+            raw_text=data.get("raw_text"),
         )
     finally:
         if temp_files:

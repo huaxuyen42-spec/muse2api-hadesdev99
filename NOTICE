@@ -1,0 +1,45 @@
+Muse2API HadesDev99 — FlowKit Compatible Edition (v2.2.1-compat)
+================================================================
+
+Upstream Attribution
+--------------------
+This repository is a fork and derivative work based on:
+  - Project: HadesDev99/muse2api
+  - URL: https://github.com/HadesDev99/muse2api
+  - Base Version: v2.2.1 (commit 23ed5472ada953833ea89ac0e3e2fd4fcc204d0b)
+  - License: MIT License
+  - Copyright: Copyright (c) 2026 MUSE2API Authors
+
+Original MIT License notice and copyright statement are preserved verbatim in
+the `LICENSE` file at the root of this repository.
+
+Summary of Modifications in This Fork (v2.2.1-compat)
+-----------------------------------------------------
+1. FlowKit Multi-Provider compatibility layer (`src/muse2api/flowkit_compat.py`)
+   wired into `app.py`, `engine.py`, `noise_client.py`, `rust_bridge.py`,
+   `store.py`, and `rust-worker/src/*`:
+   - `/v1/videos` contract with `Idempotency-Key` deduplication (HTTP 409 on
+     payload mismatch), pinned `account_id`, and strict `one_send` semantics
+     (zero internal account failover, zero video hedge, zero Chromium fallback
+     after dispatch).
+   - Synchronous P0 pre-dispatch `sent=None` persistence in SQLite before
+     sending to Rust Noise Worker (`on_dispatch`), reconciled safely on crash
+     recovery (`INTERRUPTED` / `UNKNOWN_AFTER_SEND` vs `NOT_SENT`).
+   - Three-tier SQLite task retention protecting unresolved `sent!=False`
+     FlowKit records (up to 50,000) and settled FlowKit history (up to 10,000)
+     under `MUSE2API_MAX_TASKS >= 5000`.
+   - `/admin/tasks/lookup` reconciliation route and `/admin/accounts`
+     `video_limit_*` / `busy` fields + cooldown clear endpoints.
+2. Multilingual (`VI / EN / ZH`) video rate-limit (`1h` / `24h` / `168h`),
+   `Scheduled Task`, and region/policy refusal detection with bounded cold-VM
+   Noise startup/reconnect wait (`MUSE2API_NOISE_STARTUP_WAIT_MS`) and
+   turn-evidence validation without altering user prompts.
+3. `MUSE2API_FLOWKIT_PROFILE=1` production profile disabling optional non-video
+   features (Video Hedge, MCP, Cloudflare Tunnel, CLI setup, Auto-Update) by
+   default while keeping upstream code intact.
+4. Preserved `tools/migrate_muse_accounts.py` and `tests/test_migrate_muse_accounts.py`
+   for safe bidirectional account migration and data-preserving rollback between
+   Muse2API Classic (`accounts.json`) and HadesDev99 (`muse2api.db`).
+5. Windows deployment templates (`scripts/start_gateway.ps1`,
+   `scripts/stop_gateway.ps1`, `.env.flowkit.production.example`) and
+   Vietnamese Windows/Rust/Upgrade/Rollback guide (`docs/FLOWKIT_WINDOWS_GUIDE.md`).

@@ -24,6 +24,55 @@ fn ws_path_re() -> &'static Regex {
     })
 }
 
+pub fn local_video_tool_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\bffmpeg\b[\s\S]{0,240}?(?:zoompan|xfade|-vf\b|-loop\b|libx264|\.mp4\b|\.webm\b|\.mov\b)|\bmoviepy\b|\bcv2\.VideoWriter\b)"
+        ).unwrap()
+    })
+}
+
+pub fn detect_local_video_tool_event(evn: &str, pl: &Value) -> Option<String> {
+    if evn.is_empty()
+        || matches!(
+            evn,
+            "message.user"
+                | "message.assistant"
+                | "delta.text_append"
+                | "delta.message_done"
+                | "delta.presentation"
+                | "agent.status"
+                | "task.status"
+        )
+    {
+        return None;
+    }
+    let raw = pl.to_string();
+    local_video_tool_re().find(&raw).map(|m| {
+        let snippet: String = m.as_str().chars().take(160).collect();
+        format!("{evn}: {snippet}")
+    })
+}
+
+fn negated_quota_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:không\s+phải|chứ\s+không\s+phải|khác(?:\s+với)?)\s+(?:(?:do|lỗi|vì|bởi|mã\s+lỗi)\s+){0,2}(?:(?:hệ\s+thống\s+(?:tạo|sinh|dựng)\s+video\s+)?(?:đã\s+)?(?:chạm|đạt|hết|vượt)\s+)?(?:giới\s+hạn|hạn\s+mức)\s+[^.!\n]{0,85}?(?:7\s*ngày|bảy\s*ngày|tuần|24\s*giờ|24h|ngày|(?:1\s*)?giờ)|\bnot\s+(?:due\s+to|because\s+of|a|an|the)\s+[^.,;—–!?\n]{0,55}?(?:weekly|7[- ]day|daily|24[- ]?h(?:our)?|hourly|1[- ]?h(?:our)?|(?:past|last)\s+hour)\s+(?:video\s+)?(?:generation\s+)?(?:limit|quota)|(?:不是|并非|不同于)(?:因为)?[^，,。；;!?\n]{0,30}?(?:每周|每週|本周|本週|7\s*天|七天|每日|24\s*小时|每小时|每小時|(?:过去|最近|近)?\s*(?:1|一)\s*(?:个)?小时|1\s*小时|一小时)(?:的)?(?:视频|影片)?(?:生成)?(?:次数|额度|限额|上限|配额))"
+        ).unwrap()
+    })
+}
+
+fn negated_region_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:không\s+phải|chứ\s+không\s+phải|khác(?:\s+với)?)\s+(?:(?:do|lỗi|vì|bởi|mã\s+lỗi)\s+){0,2}[^.,;—–!?\n]{0,60}?(?:quốc\s+gia|khu\s+vực)|\bnot\s+(?:(?:due\s+to|because\s+of)\s+[^.,;—–!?\n]{0,45}?\b(?:country|region)\b|(?:a|an|the)\s+(?:country(?:\s*(?:/|or)\s*region)?|region)\s+(?:issue|error|restriction|limit|block))|(?:不是|并非|不同于)(?:因为)?[^，,。；;!?\n]{0,30}?(?:国家\s*(?:/|或|与|及)?\s*地区|国家|地区)(?:限制|不支持|不可用|问题))"
+        ).unwrap()
+    })
+}
+
 pub fn builtin_prompt_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -168,10 +217,11 @@ pub fn is_quota_exhausted(text: &str) -> bool {
     if clean.is_empty() {
         return false;
     }
-    if quota_exhausted_re().is_match(&clean) {
+    let probe = negated_quota_re().replace_all(&clean, " ");
+    if quota_exhausted_re().is_match(&probe) {
         return true;
     }
-    quota_noun_re().is_match(&clean) && quota_state_re().is_match(&clean)
+    quota_noun_re().is_match(&probe) && quota_state_re().is_match(&probe)
 }
 
 pub fn is_region_blocked(text: &str) -> bool {
@@ -179,7 +229,11 @@ pub fn is_region_blocked(text: &str) -> bool {
         return true;
     }
     let clean = clean_text(text, 2000);
-    !clean.is_empty() && region_word_re().is_match(&clean) && unsupported_word_re().is_match(&clean)
+    if clean.is_empty() {
+        return false;
+    }
+    let probe = negated_region_re().replace_all(&clean, " ");
+    region_word_re().is_match(&probe) && unsupported_word_re().is_match(&probe)
 }
 
 pub fn is_policy_rejected(text: &str) -> bool {
@@ -228,11 +282,16 @@ pub fn media_refusal_text(text: &str, expect: &str) -> Option<String> {
     }
     let re = if expect == "video" { refusal_video_re() } else { refusal_image_re() };
     for line in text.lines().rev() {
-        let clean = clean_text(line, 240);
+        let clean = clean_text(line, 600);
         if clean.is_empty() {
             continue;
         }
-        if re.is_match(&clean) || (region_word_re().is_match(&clean) && unsupported_word_re().is_match(&clean)) {
+        let probe = if expect == "video" {
+            negated_region_re().replace_all(&clean, " ").into_owned()
+        } else {
+            clean.clone()
+        };
+        if re.is_match(&probe) || (region_word_re().is_match(&probe) && unsupported_word_re().is_match(&probe)) {
             return Some(clean);
         }
     }

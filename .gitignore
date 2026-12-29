@@ -5,6 +5,7 @@ rust-worker/target/
 *$py.class
 *.so
 .Python
+.venv/
 env/
 venv/
 ENV/
@@ -41,11 +42,15 @@ data/tunnel-cf/
 data/bin/
 data/tasks.json
 data/muse2api.db*
+*.db
+*.db-wal
+*.db-shm
 *.accounts.backup.json
 data/*.accounts.backup.json
 data/.installed_sha
 data/debug-*.json
 data/tmp*
+data/ref_spool/
 data/media/*
 !data/media/.gitkeep
 data/downloads/*
@@ -56,6 +61,9 @@ data/auto_import_errors/
 data/mail_accounts.txt
 chrome-profile/
 muse2api-profiles/
+profiles/
+logs/
+tmp/
 
 # Logs & Backups
 *.log

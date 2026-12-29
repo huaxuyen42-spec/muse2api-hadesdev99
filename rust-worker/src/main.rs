@@ -30,12 +30,12 @@ use tokio_util_stream::ReceiverStream;
 use uuid::Uuid;
 
 use crate::media::{
-    builtin_prompt_re, classify_failure, extract_candidates, extract_done_text,
-    is_media_status_pending, is_quota_exhausted, is_region_blocked, is_service_busy,
-    is_streaming_quota_ready, media_refusal_text, pick_ext, summarize_model_error, Candidate,
-    VIDEO_EXTS,
+    builtin_prompt_re, classify_failure, detect_local_video_tool_event, extract_candidates,
+    extract_done_text, extract_error_signals, is_media_status_pending, is_quota_exhausted,
+    is_region_blocked, is_service_busy, is_streaming_quota_ready, media_refusal_text, pick_ext,
+    summarize_model_error, Candidate, VIDEO_EXTS,
 };
-use crate::noise::{NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
+use crate::noise::{startup_wait_budget, NoiseConn, NoiseCreds, NoisePool, ProxyConfig};
 use crate::proto::ServiceEventKind;
 
 const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
@@ -102,6 +102,8 @@ struct GenerateReq {
     media_dir: String,
     #[serde(default)]
     refs: Vec<RefInput>,
+    #[serde(default)]
+    one_send: bool,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +148,9 @@ struct ErrorResp {
     ok: bool,
     error_kind: String,
     message: String,
+    sent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_text: Option<String>,
 }
 
 fn default_expect() -> String {
@@ -175,9 +180,13 @@ async fn checkout_with_proxy_retry(
     proxy: Option<&ProxyConfig>,
     creds: &NoiseCreds,
     allow_reuse: bool,
+    wait_budget: &mut Duration,
     deadline: Instant,
 ) -> Result<NoiseConn, String> {
-    match pool.checkout(account_id, proxy, creds, allow_reuse).await {
+    match pool
+        .checkout_with_startup_wait(account_id, proxy, creds, allow_reuse, wait_budget, deadline)
+        .await
+    {
         Ok(c) => Ok(c),
         Err(e) => {
             if proxy.is_some()
@@ -185,7 +194,8 @@ async fn checkout_with_proxy_retry(
                 && deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(5)
             {
                 tokio::time::sleep(Duration::from_millis(800)).await;
-                pool.checkout(account_id, proxy, creds, false).await
+                pool.checkout_with_startup_wait(account_id, proxy, creds, false, wait_budget, deadline)
+                    .await
             } else {
                 Err(e)
             }
@@ -452,6 +462,10 @@ async fn download_candidate(
     })))
 }
 
+fn is_startup_not_ready_502(code: u16, body: &[u8]) -> bool {
+    code == 502 && String::from_utf8_lossy(body).contains("startup_not_ready")
+}
+
 async fn post_chat_stream(
     state: &AppState,
     conn: &mut NoiseConn,
@@ -460,18 +474,90 @@ async fn post_chat_stream(
     proxy: Option<&ProxyConfig>,
     items: &[Value],
     session_id: &str,
-) -> Result<String, (&'static str, String)> {
+    one_send: bool,
+    wait_budget: &mut Duration,
+    hard_deadline: Instant,
+) -> Result<(String, bool), (&'static str, String, bool)> {
     let payload = json!({ "items": items, "session_id": session_id }).to_string();
-    for attempt in 0..2 {
-        match conn
-            .request("POST", "/chat/stream", payload.as_bytes(), Duration::from_secs(30))
+    if one_send && conn.reused {
+        // Liveness check before writing any prompt bytes so one_send never writes into a dead socket.
+        if conn.probe_alive(Duration::from_secs(4)).await.is_err() {
+            let fresh = checkout_with_proxy_retry(
+                &state.pool,
+                account_id,
+                proxy,
+                creds,
+                false,
+                wait_budget,
+                hard_deadline,
+            )
             .await
-        {
+            .map_err(|ce| {
+                let (k, m) = classify_conn_err(&ce, proxy.is_some());
+                (k, m, false)
+            })?;
+            let old = std::mem::replace(conn, fresh);
+            old.close().await;
+        }
+    }
+    let startup_steps_ms = [1500u64, 2500, 3500, 2500];
+    let mut startup_step_idx = 0usize;
+    let mut stale_retry_used = false;
+    loop {
+        let sid = match conn.send_req("POST", "/chat/stream", payload.as_bytes()).await {
+            Ok(s) => s,
+            Err(e) => {
+                let may_have_transmitted = e.contains("timed out");
+                if !one_send && !may_have_transmitted && !stale_retry_used && conn.reused {
+                    stale_retry_used = true;
+                    match state.pool.checkout(account_id, proxy, creds, false).await {
+                        Ok(fresh) => {
+                            let old = std::mem::replace(conn, fresh);
+                            old.close().await;
+                            continue;
+                        }
+                        Err(ce) => {
+                            let (k, m) = classify_conn_err(&ce, proxy.is_some());
+                            return Err((k, m, false));
+                        }
+                    }
+                }
+                if one_send && may_have_transmitted {
+                    return Err(("generation", format!("Noise /chat/stream send uncertain: {e}"), true));
+                }
+                let (k, m) = classify_conn_err(&e, proxy.is_some());
+                return Err((k, m, may_have_transmitted));
+            }
+        };
+        match conn.await_response(sid, "POST", "/chat/stream", Duration::from_secs(30)).await {
             Ok((code, _, body)) => {
                 if !matches!(code, 200 | 201 | 202) {
+                    let now = Instant::now();
+                    if is_startup_not_ready_502(code, &body) && !wait_budget.is_zero() && now < hard_deadline {
+                        let rem = hard_deadline.saturating_duration_since(now);
+                        let wait = Duration::from_millis(
+                            startup_steps_ms[startup_step_idx.min(startup_steps_ms.len() - 1)],
+                        )
+                        .min(*wait_budget)
+                        .min(rem);
+                        if !wait.is_zero() {
+                            *wait_budget = wait_budget.saturating_sub(wait);
+                            startup_step_idx += 1;
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                    }
+                    let kind = if code == 401 {
+                        "auth"
+                    } else if one_send {
+                        "generation"
+                    } else {
+                        "fallback"
+                    };
                     return Err((
-                        "fallback",
+                        kind,
                         format!("Noise /chat/stream HTTP {code}: {}", String::from_utf8_lossy(&body)),
+                        false,
                     ));
                 }
                 let first_line = String::from_utf8_lossy(&body)
@@ -480,28 +566,35 @@ async fn post_chat_stream(
                     .unwrap_or("{}")
                     .to_string();
                 if let Ok(v) = serde_json::from_str::<Value>(&first_line) {
-                    if let Some(sid) = v.get("session_id").and_then(|s| s.as_str()) {
-                        return Ok(sid.to_string());
+                    if let Some(s) = v.get("session_id").and_then(|s| s.as_str()) {
+                        return Ok((s.to_string(), true));
                     }
                 }
-                return Ok(session_id.to_string());
+                return Ok((session_id.to_string(), true));
             }
             Err(e) => {
-                if attempt == 0 && conn.reused {
+                if !one_send && !stale_retry_used && conn.reused {
+                    stale_retry_used = true;
                     match state.pool.checkout(account_id, proxy, creds, false).await {
                         Ok(fresh) => {
                             let old = std::mem::replace(conn, fresh);
                             old.close().await;
                             continue;
                         }
-                        Err(ce) => return Err(classify_conn_err(&ce, proxy.is_some())),
+                        Err(ce) => {
+                            let (k, m) = classify_conn_err(&ce, proxy.is_some());
+                            return Err((k, m, true));
+                        }
                     }
                 }
-                return Err(classify_conn_err(&e, proxy.is_some()));
+                if one_send {
+                    return Err(("generation", format!("Noise /chat/stream ACK lost after send: {e}"), true));
+                }
+                let (k, m) = classify_conn_err(&e, proxy.is_some());
+                return Err((k, m, true));
             }
         }
     }
-    Err(("fallback", "chat/stream retries exhausted".into()))
 }
 
 async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -524,13 +617,15 @@ async fn handle_generate(State(st): State<Arc<AppState>>, Json(req): Json<Genera
     st.active_tasks.fetch_add(1, Ordering::Relaxed);
     let _guard = ActiveGuard(st.clone());
     match run_generate(st.clone(), req).await {
-        Ok(val) => (StatusCode::OK, Json(json!({"ok": true, "result": val}))).into_response(),
-        Err((kind, msg)) => (
+        Ok(val) => (StatusCode::OK, Json(json!({"ok": true, "sent": true, "result": val}))).into_response(),
+        Err((kind, msg, sent, raw_text)) => (
             StatusCode::OK,
             Json(ErrorResp {
                 ok: false,
                 error_kind: kind.to_string(),
                 message: msg,
+                sent,
+                raw_text,
             }),
         )
             .into_response(),
@@ -544,34 +639,42 @@ impl Drop for ActiveGuard {
     }
 }
 
-async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'static str, String)> {
+async fn run_generate(
+    st: Arc<AppState>,
+    req: GenerateReq,
+) -> Result<Value, (&'static str, String, bool, Option<String>)> {
     let deadline = Instant::now() + Duration::from_secs_f64(req.timeout.max(5.0));
+    let mut wait_budget = startup_wait_budget();
     let media_dir = PathBuf::from(&req.media_dir);
     tokio::fs::create_dir_all(&media_dir)
         .await
-        .map_err(|e| ("generation", format!("mkdir media_dir failed: {e}")))?;
+        .map_err(|e| ("generation", format!("mkdir media_dir failed: {e}"), false, None))?;
 
     let mut conn = checkout_with_proxy_retry(
         &st.pool,
         &req.account_id,
         req.proxy.as_ref(),
         &req.creds,
-        true,
+        !req.one_send,
+        &mut wait_budget,
         deadline,
     )
     .await
-    .map_err(|e| classify_conn_err(&e, req.proxy.is_some()))?;
+    .map_err(|e| {
+        let (k, m) = classify_conn_err(&e, req.proxy.is_some());
+        (k, m, false, None)
+    })?;
 
     let (items, upload_hashes, uploaded_paths) = match prepare_items(&mut conn, &req.prompt, &req.refs).await {
         Ok(v) => v,
         Err(e) => {
             conn.close().await;
-            return Err(("generation", e));
+            return Err(("generation", e, false, None));
         }
     };
 
     let init_sid = Uuid::new_v4().to_string();
-    let session_id = match post_chat_stream(
+    let (session_id, _sent_ok) = match post_chat_stream(
         &st,
         &mut conn,
         &req.account_id,
@@ -579,14 +682,17 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
         req.proxy.as_ref(),
         &items,
         &init_sid,
+        req.one_send,
+        &mut wait_budget,
+        deadline,
     )
     .await
     {
-        Ok(sid) => sid,
-        Err(e) => {
+        Ok(v) => v,
+        Err((k, m, s)) => {
             cleanup_uploads(&mut conn, &uploaded_paths).await;
             conn.close().await;
-            return Err(e);
+            return Err((k, m, s, None));
         }
     };
 
@@ -594,8 +700,10 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
     let t_sent = Instant::now();
     let mut builtin_sent = 0u8;
     let mut sub_sid: Option<u64> = None;
-    let mut result: Option<Result<Value, (&'static str, String)>> = None;
+    let mut result: Option<Result<Value, (&'static str, String, Option<String>)>> = None;
     let mut can_reuse = false;
+    let mut turn_texts_collected: Vec<String> = Vec::new();
+    let mut turn_tool_evs: Vec<String> = Vec::new();
 
     // 1. Push-first NDJSON subscription (/chat/subscribe)
     let sub_wait = deadline
@@ -622,6 +730,13 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 };
                 let evn = obj.get("event").and_then(|v| v.as_str()).unwrap_or("");
                 let pl = obj.get("payload").unwrap_or(&Value::Null);
+                if req.expect == "video" {
+                    if let Some(tev) = detect_local_video_tool_event(evn, pl) {
+                        if turn_tool_evs.len() < 4 && !turn_tool_evs.contains(&tev) {
+                            turn_tool_evs.push(tev);
+                        }
+                    }
+                }
 
                 if evn == "delta.presentation" {
                     let ev_wrap = json!({"event_name": "delta.presentation", "payload": pl});
@@ -661,7 +776,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                                 break;
                             }
                             Err(e) => {
-                                result = Some(Err(("generation", e)));
+                                result = Some(Err(("generation", e, None)));
                                 break 'push;
                             }
                         }
@@ -678,7 +793,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                             if is_streaming_quota_ready(acc) {
                                 let cancel_body = json!({"session_id": session_id}).to_string();
                                 let _ = conn.send_req("POST", "/chat/cancel", cancel_body.as_bytes()).await;
-                                result = Some(Err(("quota", summarize_model_error(acc, "quota"))));
+                                result = Some(Err(("quota", summarize_model_error(acc, "quota"), Some(acc.clone()))));
                                 break 'push;
                             }
                         }
@@ -692,7 +807,10 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         }
                     }
                     if !full_txt.is_empty() {
-                        last_asst_txt = full_txt.clone();
+                        if turn_texts_collected.last().map(|s| s.as_str()) != Some(full_txt.as_str()) {
+                            turn_texts_collected.push(full_txt.clone());
+                        }
+                        last_asst_txt = turn_texts_collected.join(" ");
                         if is_media_status_pending(&full_txt) {
                             pending_media_seen = true;
                         }
@@ -733,7 +851,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                                     break;
                                 }
                                 Err(e) => {
-                                    result = Some(Err(("generation", e)));
+                                    result = Some(Err(("generation", e, None)));
                                     break 'push;
                                 }
                             }
@@ -741,15 +859,20 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         if sub_sid.is_none() {
                             break 'push;
                         }
-                        if is_quota_exhausted(&full_txt) {
+                        if is_quota_exhausted(&last_asst_txt) {
                             result = Some(Err((
                                 "quota",
-                                summarize_model_error(&full_txt, "quota"),
+                                summarize_model_error(&last_asst_txt, "quota"),
+                                Some(last_asst_txt.clone()),
                             )));
                             break 'push;
                         }
-                        if let Some(refusal) = media_refusal_text(&full_txt, &req.expect) {
-                            result = Some(Err(("refusal", summarize_model_error(&refusal, "refusal"))));
+                        if let Some(refusal) = media_refusal_text(&last_asst_txt, &req.expect) {
+                            result = Some(Err((
+                                "refusal",
+                                summarize_model_error(&refusal, "refusal"),
+                                Some(last_asst_txt.clone()),
+                            )));
                             break 'push;
                         }
                         if req.expect == "video"
@@ -826,7 +949,9 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         }
                     }
                     if is_daemon_idle(&mut conn).await {
-                        result = Some(Err(classify_failure(&last_asst_txt, &hist_evs, &req.expect)));
+                        let (ck, cm) = classify_failure(&last_asst_txt, &hist_evs, &req.expect);
+                        let raw_sig = format!("{last_asst_txt}\n{}", extract_error_signals(&hist_evs));
+                        result = Some(Err((ck, cm, Some(raw_sig))));
                         break 'push;
                     }
                     break 'push;
@@ -966,14 +1091,14 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     let attempt_idx = reconnects as usize;
                     reconnects += 1;
                     if attempt_idx >= RECONNECT_DELAYS_MS.len() || Instant::now() >= deadline {
-                        result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"))));
+                        result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"), None)));
                         break;
                     }
                     let wait_ms = RECONNECT_DELAYS_MS[attempt_idx];
                     let rem_wait = deadline.saturating_duration_since(Instant::now());
                     tokio::time::sleep(rem_wait.min(Duration::from_millis(wait_ms))).await;
                     if Instant::now() >= deadline {
-                        result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"))));
+                        result = Some(Err(("generation", format!("Lost connection to Muse VM session: {e}"), None)));
                         break;
                     }
                     match st.pool.checkout(&req.account_id, req.proxy.as_ref(), &req.creds, false).await {
@@ -985,7 +1110,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                         }
                         Err(ce) => {
                             if (reconnects as usize) >= RECONNECT_DELAYS_MS.len() || Instant::now() >= deadline {
-                                result = Some(Err(("generation", format!("Failed to reconnect to Muse VM session: {ce}"))));
+                                result = Some(Err(("generation", format!("Failed to reconnect to Muse VM session: {ce}"), None)));
                                 break;
                             }
                             continue;
@@ -996,7 +1121,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             let elapsed = t_sent.elapsed().as_secs_f64();
             if h_code == 404 {
                 if elapsed > 30.0 {
-                    result = Some(Err(("generation", "Muse did not create generation session (404)".into())));
+                    result = Some(Err(("generation", "Muse did not create generation session (404)".into(), None)));
                     break;
                 }
                 continue;
@@ -1010,6 +1135,17 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             let Some(evs) = hv.pointer("/result/chat_events").and_then(|v| v.as_array()) else {
                 continue;
             };
+            if req.expect == "video" {
+                for ev in evs {
+                    let en = ev.get("event_name").and_then(|x| x.as_str()).unwrap_or("");
+                    let epl = ev.get("payload").unwrap_or(&Value::Null);
+                    if let Some(tev) = detect_local_video_tool_event(en, epl) {
+                        if turn_tool_evs.len() < 4 && !turn_tool_evs.contains(&tev) {
+                            turn_tool_evs.push(tev);
+                        }
+                    }
+                }
+            }
             let mut found = false;
             for cand in extract_candidates(evs, &req.expect) {
                 if !seen_paths.insert(cand.path.clone()) {
@@ -1037,7 +1173,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        result = Some(Err(("generation", e)));
+                        result = Some(Err(("generation", e, None)));
                         found = true;
                         break;
                     }
@@ -1055,13 +1191,22 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                 continue;
             };
             let cur_mid = latest.get("message_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let cur_txt = latest
-                .get("display_text")
-                .or_else(|| latest.pointer("/payload/display_text"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let cur_txt: String = asst
+                .iter()
+                .filter_map(|m| {
+                    let s = m
+                        .get("display_text")
+                        .or_else(|| m.pointer("/payload/display_text"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if s.is_empty() { None } else { Some(s) }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !cur_txt.is_empty() {
+                turn_texts_collected = vec![cur_txt.clone()];
+            }
             let ready = latest.get("display_text_ready").and_then(|x| x.as_bool()).unwrap_or(false);
             if cur_txt.is_empty() {
                 continue;
@@ -1103,6 +1248,7 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
                     result = Some(Err((
                         "quota",
                         summarize_model_error(&cur_txt, "quota"),
+                        Some(cur_txt.clone()),
                     )));
                     break;
                 }
@@ -1111,14 +1257,20 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
             if let Some(refusal) = media_refusal_text(&cur_txt, &req.expect) {
                 refusal_stable += 1;
                 if refusal_stable >= 3 && elapsed > 6.0 {
-                    result = Some(Err(("refusal", summarize_model_error(&refusal, "refusal"))));
+                    result = Some(Err((
+                        "refusal",
+                        summarize_model_error(&refusal, "refusal"),
+                        Some(cur_txt.clone()),
+                    )));
                     break;
                 }
                 continue;
             }
             let settled = !is_media_status_pending(&cur_txt) && txt_stable >= 6 && elapsed > 8.0;
             if settled && is_daemon_idle(&mut conn).await {
-                result = Some(Err(classify_failure(&cur_txt, evs, &req.expect)));
+                let (ck, cm) = classify_failure(&cur_txt, evs, &req.expect);
+                let raw_sig = format!("{cur_txt}\n{}", extract_error_signals(evs));
+                result = Some(Err((ck, cm, Some(raw_sig))));
                 break;
             }
         }
@@ -1134,7 +1286,21 @@ async fn run_generate(st: Arc<AppState>, req: GenerateReq) -> Result<Value, (&'s
     } else {
         conn.close().await;
     }
-    result.unwrap_or_else(|| Err(("generation", "Generation timed out with no output media".into())))
+    match result {
+        Some(Ok(mut v)) => {
+            if let Some(obj) = v.as_object_mut() {
+                if !turn_texts_collected.is_empty() {
+                    obj.insert("turn_text".into(), Value::String(turn_texts_collected.join(" ")));
+                }
+                if !turn_tool_evs.is_empty() {
+                    obj.insert("tool_evidence".into(), Value::String(turn_tool_evs.join(" | ")));
+                }
+            }
+            Ok(v)
+        }
+        Some(Err((k, m, raw))) => Err((k, m, true, raw)),
+        None => Err(("generation", "Generation timed out with no output media".into(), true, None)),
+    }
 }
 
 async fn cleanup_uploads(conn: &mut NoiseConn, paths: &[String]) {
@@ -1215,12 +1381,14 @@ async fn run_chat_stream(
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) {
     let deadline = Instant::now() + Duration::from_secs_f64(req.timeout.max(5.0));
+    let mut wait_budget = startup_wait_budget();
     let mut conn = match checkout_with_proxy_retry(
         &st.pool,
         &req.account_id,
         req.proxy.as_ref(),
         &req.creds,
         true,
+        &mut wait_budget,
         deadline,
     )
     .await
@@ -1250,7 +1418,7 @@ async fn run_chat_stream(
         .map(str::to_string)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let mut max_seq = req.baseline_seq;
-    let session_id = match post_chat_stream(
+    let (session_id, _) = match post_chat_stream(
         &st,
         &mut conn,
         &req.account_id,
@@ -1258,11 +1426,14 @@ async fn run_chat_stream(
         req.proxy.as_ref(),
         &items,
         &init_sid,
+        false,
+        &mut wait_budget,
+        deadline,
     )
     .await
     {
         Ok(s) => s,
-        Err((kind, msg)) => {
+        Err((kind, msg, _)) => {
             cleanup_uploads(&mut conn, &uploaded_paths).await;
             conn.close().await;
             let _ = send_ndjson(&tx, json!({"type": "error", "error_kind": kind, "message": msg})).await;
@@ -1620,12 +1791,14 @@ async fn handle_delete_session(
 ) -> Json<Value> {
     let timeout = Duration::from_secs_f64(req.timeout.max(3.0));
     let deadline = Instant::now() + timeout;
+    let mut wait_budget = Duration::ZERO;
     let mut conn = match checkout_with_proxy_retry(
         &st.pool,
         &req.account_id,
         req.proxy.as_ref(),
         &req.creds,
         true,
+        &mut wait_budget,
         deadline,
     )
     .await
